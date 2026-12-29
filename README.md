@@ -2,9 +2,9 @@
 
 **Windows x64 · D-LiDAR2000 · v1.0.0**
 
-[下载 AirborneLiDAR.exe（约 120 MiB）](https://github.com/mashengran2001-prog/airborne-lidar/releases/latest/download/AirborneLiDAR.exe)　·　[版本与校验文件](https://github.com/mashengran2001-prog/airborne-lidar/releases/latest)
+[下载 AirborneLiDAR.exe（约 120 MiB）](https://github.com/mashengran2001-prog/airborne-lidar/releases/latest/download/AirborneLiDAR.exe)　·　[下载源码包](https://github.com/mashengran2001-prog/airborne-lidar/releases/download/v1.0.0/AirborneLiDAR-v1.0.0-source.zip)　·　[版本与校验文件](https://github.com/mashengran2001-prog/airborne-lidar/releases/latest)
 
-从原始雷达航带、惯导和机载定位记录生成点云，在本机完成航带平差、接缝优化、分类与智点云分带导出。仓库提供 Windows 发行程序和使用说明。请从 Releases 下载 EXE。
+从原始雷达航带、惯导和机载定位记录生成点云，在本机完成航带平差、接缝优化、分类与智点云分带导出。可直接下载 EXE。需要源码时请选择发布附件 **AirborneLiDAR-v1.0.0-source.zip**，解压后见 `BUILD.md`。GitHub 自动生成的 v1.0.0 源码快照仅包含该标签创建时的说明和截图。
 
 ![程序初始界面，示例成果路径](docs/interface.png)
 
