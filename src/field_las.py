@@ -1,12 +1,16 @@
 """Write LAS 1.4 format 7 in acquisition order and verify against the checked source files."""
 
 from contextlib import ExitStack
-from pathlib import Path
+
+import laspy
 import numpy as np
-import laspy, pyproj
-from field_sources import Surface, load, file_check, clock, save_json
-from field_terrain import MISSING, classify
+import pyproj
+
 from field_products import write_table
+from field_sources import Surface, clock, file_check
+from field_terrain import MISSING, classify
+from records import Header
+from store import save_report
 
 FILES = {
     'classified': 'classified.las',
@@ -20,7 +24,7 @@ BANDS = ('red', 'green', 'blue')
 
 
 def header(s):
-    h = laspy.LasHeader(version='1.4', point_format=7)
+    h = Header(version='1.4', point_format=7)
     h.offsets = s.off.copy()
     h.scales = np.full(3, 0.001)
     h.add_crs(pyproj.CRS.from_epsg(4547))
@@ -71,15 +75,16 @@ def agl(h):
     return np.where(h == MISSING, -9999.0, h * 0.001).astype('f4')
 
 
-def write_las(plan, work, grids, out, rgb, kind, log):
+def write_las(plan, selection, grids, out, rgb, kind, log):
     file_check(plan)
     s = Surface(plan)
     h = header(s)
     pf = h.point_format
     if (rgb is None) != (kind == 0) or kind not in (0, 1, 2, 3):
         raise ValueError('影像来源标签错误')
-    owner = np.load(work / 'owner.npy').ravel()
-    measured = load(work / 'measured.json')
+    owner = selection.owner.ravel()
+    measured = selection.record
+    log(f"分类并写入主点云和分类子集，{measured['selected']:,} 点")
     src_count = np.zeros(3, 'i8')
     rows = []
     total = np.zeros(32, 'i8')
@@ -143,7 +148,7 @@ def write_las(plan, work, grids, out, rgb, kind, log):
                     last_s=part['last'],
                 )
             )
-            log('写入分类与分层 LAS', line, '/', len(plan['parts']), '去重去噪', nc, '地面', ng, '有色', ncol)
+            log.tick(line / len(plan['parts']))
     if selected != measured['selected']:
         raise RuntimeError('主航带有效回波总计错误')
     bins = {str(i): int(total[i]) for i in (1, 2, 3, 4, 5, 6, 7, 18)}
@@ -169,16 +174,18 @@ def write_las(plan, work, grids, out, rgb, kind, log):
     if sum(bins.values()) != selected:
         raise RuntimeError('未定义分类号')
     write_table(out / 'strips.csv', rows)
+    log(f"写入完成，地面 {bins['2']:,} 点，植被 {sum(bins[k] for k in '345'):,} 点，设施 {bins['6']:,} 点")
     return result
 
 
-def readback(plan, work, grids, out, rgb, kind, result, terrain, log):
+def readback(plan, selection, grids, out, rgb, kind, result, terrain, log):
     """Re-read the entire output in original pulse order, including the class extracts."""
     with ExitStack() as stack:
-        return _verify(stack, plan, work, grids, out, rgb, kind, result, terrain, log)
+        return _verify(stack, plan, selection, grids, out, rgb, kind, result, terrain, log)
 
 
-def _verify(stack, plan, work, grids, out, rgb, kind, result, terrain, log):
+def _verify(stack, plan, selection, grids, out, rgb, kind, result, terrain, log):
+    log('逐点回读，核对坐标、原始属性、分类和颜色')
     s = Surface(plan)
     expected = header(s)
     arrays = {}
@@ -205,7 +212,7 @@ def _verify(stack, plan, work, grids, out, rgb, kind, result, terrain, log):
     colored = 0
     old_overlap = 0
     histogram = np.zeros(32, 'i8')
-    owner = np.load(work / 'owner.npy').ravel()
+    owner = selection.owner.ravel()
     covered = np.zeros(owner.shape, bool)
 
     def pop(name, n):
@@ -258,7 +265,7 @@ def _verify(stack, plan, work, grids, out, rgb, kind, result, terrain, log):
                 n = int(mask.sum())
                 if n and (saved[mask].tobytes() != pop(name, n).tobytes()):
                     raise ValueError('分层点不一致 ' + name)
-        log('核对全部坐标、原始属性、分类、RGB 和分层文件', line, '/', len(plan['parts']))
+        log.tick(line / len(plan['parts']))
     if offsets != result['files'] or int(histogram[2]) != terrain['ground_points'] or result['rgb_valid'] != colored:
         raise RuntimeError('输出点数与地面支持、有效颜色统计不符')
     if raw_count != result['selected'] or any(histogram[int(i)] != n for i, n in result['classes'].items()):
@@ -283,5 +290,5 @@ def _verify(stack, plan, work, grids, out, rgb, kind, result, terrain, log):
         output_overlap=0,
         attributes=['X', 'Y', 'Z', *COPY, 'line', 'classification', 'red', 'green', 'blue', 'HeightAGL', 'RGBSource'],
     )
-    save_json(out / 'verification.json', proof)
+    save_report(out / 'verification.json', proof)
     return proof

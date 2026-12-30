@@ -1,22 +1,27 @@
 """LAS 1.2 point format 3 for the installed SmartPointCloud import workflow."""
 
-from pathlib import Path
-import csv, hashlib, os, uuid
+import csv
+import shutil
+import uuid
 from contextlib import ExitStack
+
 import laspy
 import numpy as np
 import pyproj
-from field_sources import HOME, clock, load, save_json, stamp
-from field_cloud import ZONE
-from field_build import valid
 
-BASE = HOME / 'SmartPointCloud'
+from field_build import valid
+from field_sources import clock
+from records import Header
+from runtime_portable import HOME, ZONE
+from store import read, save_report, stamp
+from survey import result_is_80
+
 N = 850000
 COPY = ('X', 'Y', 'Z', 'intensity', 'user_data', 'point_source_id', 'gps_time', 'red', 'green', 'blue')
 
 
 def compatible(src):
-    h = laspy.LasHeader(version='1.2', point_format=3)
+    h = Header(version='1.2', point_format=3)
     h.scales = src.scales.copy()
     h.offsets = src.offsets.copy()
     h.system_identifier = 'Airborne LiDAR'
@@ -54,11 +59,12 @@ def sample(a, h):
     return (a['X'] >= x0) & (a['X'] < x1) & (a['Y'] >= y0) & (a['Y'] < y1)
 
 
-def old(path):
+def old(path, base):
+    """The verified strip export of a day product in `base`, or None."""
     try:
-        a = load(path / 'smartpoint.json')
-        root = BASE / a['name']
-        if root.parent != BASE or load(root / 'check.json') != a:
+        a = read(path / 'smartpoint.json')
+        root = base / a['name']
+        if root.parent != base or read(root / 'check.json') != a:
             return None
         if (
             a.get('delivery') != 'strips-v1'
@@ -120,7 +126,7 @@ def pieces(rows, limit=MAX_RECORDS):
         stem = 'strips/' + row['flight'] + '_Lidar2000_' + str(row['original_strip']).zfill(4)
         while left > 0:
             n = min(left, limit)
-            suffix = '_part%02d' % j if int(row['clean']) > limit else ''
+            suffix = f'_part{j:02d}' if int(row['clean']) > limit else ''
             yield stem + suffix + '.las', dict(row, clean=n)
             left -= n
             j += 1
@@ -140,35 +146,20 @@ def instructions(day, master, detail, nstrips):
     return note
 
 
-def export(path, log=print):
-    path = Path(path)
-    prev = old(path)
+def export(path, base, log):
+    """Write one LAS 1.2 file per strip below `base` and read every point back."""
+    prev = old(path, base)
     if prev:
         return prev
     if not valid(path):
         raise ValueError('请先核验按日主文件')
-    m = load(path / 'summary.json')
+    m = read(path / 'summary.json')
     day = m['date']
-    tag = day + '_80m'
-    root = BASE / tag
-    BASE.mkdir(exist_ok=True)
-    if root.exists():
-        tag = tag + '_' + path.name.split('_')[-1]
-        root = BASE / tag
-        if root.exists():
-            tag += '_' + uuid.uuid4().hex[:6]
-            root = BASE / tag
-    from survey import result_is_80
-
-    if not all(result_is_80(load(HOME / leg['raw'] / 'summary.json')) for leg in m['legs']):
+    if not all(result_is_80(read(HOME / leg['raw'] / 'summary.json')) for leg in m['legs']):
         raise ValueError('只导出已确认的 80 米激光雷达成果')
-    out = BASE / ('.writing_' + uuid.uuid4().hex)
-    out.mkdir()
-    (out / 'strips').mkdir()
-    (out / 'preview').mkdir()
-    detail = 'preview/' + day + '_80m_rain.las'
     datafile = path / 'classified.las'
-    source = stamp([datafile, path / 'summary.json', path / 'verification.json'])
+    sources = [datafile, path / 'summary.json', path / 'verification.json']
+    source = stamp(sources)
     with (path / 'strips.csv').open(encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     count = m['las']['points']
@@ -177,8 +168,66 @@ def export(path, log=print):
     split = dict(pieces(rows))
     if sum(int(v['clean']) for v in split.values()) != count:
         raise ValueError('分航带文件名重复')
+    base.mkdir(exist_ok=True)
+    root = base / (day + '_80m')
+    if root.exists():
+        root = base / (root.name + '_' + path.name.split('_')[-1])
+        if root.exists():
+            root = base / (root.name + '_' + uuid.uuid4().hex[:6])
+    detail = 'preview/' + day + '_80m_rain.las'
+    out = base / ('.writing_' + uuid.uuid4().hex)
+    (out / 'strips').mkdir(parents=True)
+    (out / 'preview').mkdir()
+    try:
+        log(f'{day}  输出智点云分带，{len(split)} 个 LAS 1.2 文件')
+        with log.span(0, 0.55):
+            h, parts = _write(datafile, out, split, detail, count, log)
+        nplot = parts.get(detail, 0)
+        if not nplot:
+            (out / 'preview').rmdir()
+        log(f'{day}  逐点回读智点云分带')
+        with log.span(0.55, 1):
+            _read_back(datafile, out, split, detail, h, count, nplot, log)
+        if source != stamp(sources):
+            raise ValueError('主文件已变化')
+        data = dict(
+            state='passed',
+            created=clock(),
+            date=day,
+            name=root.name,
+            source=source,
+            flights=[r['flight'] for r in m['legs']],
+            format='LAS 1.2 / 3',
+            record_size=34,
+            epsg=4547,
+            gps_time='week seconds',
+            points=count,
+            strips=len(split),
+            sample_points=nplot,
+            delivery='strips-v1',
+            detail=detail if nplot else None,
+            files={k: dict(points=v, bytes=(out / k).stat().st_size) for k, v in parts.items()},
+            checked_fields=list(COPY)
+            + ['classification', 'return_number', 'number_of_returns', 'flags', 'scan_angle (rounded degree)'],
+        )
+        note = instructions(day, datafile, data['detail'], data['strips'])
+        (out / '导入说明.txt').write_text(note, encoding='utf-8-sig')
+        save_report(out / 'check.json', data)
+        out.rename(root)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    save_report(path / 'smartpoint.json', data)
+    if old(path, base) != data:
+        raise RuntimeError('发布后的 LAS 目录核对失败')
+    log(f'{day}  智点云分带通过回读，{count:,} 点' + (f'，试验区 {nplot:,} 点' if nplot else ''))
+    return data
+
+
+def _write(datafile, out, split, detail, count, log):
+    """Split the classified cloud into strips. Returns the common header and the points of each file."""
     parts = {}
-    nplot = 0
+    nplot = done = 0
     with ExitStack() as stack:
         src = stack.enter_context(laspy.open(datafile))
         x = src.header
@@ -192,46 +241,42 @@ def export(path, log=print):
             raise ValueError('主文件格式或时间系统不符')
         h = compatible(x)
         pf = h.point_format
-
-        def opened(name):
-            return laspy.open(out / name, mode='w', header=h)
-
         small = None
         for name, row in split.items():
             remain = parts[name] = int(row['clean'])
             line = int(row['line'])
-            with opened(name) as one:
+            with laspy.open(out / name, mode='w', header=h) as one:
                 while remain:
                     a = src.read_points(min(N, remain)).array
                     if len(a) != min(N, remain) or np.any(a['point_source_id'] != line):
                         raise ValueError('主航带顺序或点数变化')
                     b = pack(a, pf)
-                    points = laspy.PackedPointRecord(b, pf)
-                    one.write_points(points)
+                    one.write_points(laspy.PackedPointRecord(b, pf))
                     k = sample(a, h)
                     if np.any(k):
                         if small is None:
-                            small = stack.enter_context(opened(detail))
-                        if nplot + int(k.sum()) > MAX_RECORDS:
+                            small = stack.enter_context(laspy.open(out / detail, mode='w', header=h))
+                        nplot += int(k.sum())
+                        if nplot > MAX_RECORDS:
                             raise ValueError('试验区点数已超过分带上限')
                         small.write_points(laspy.PackedPointRecord(b[k], pf))
-                        nplot += int(k.sum())
                     remain -= len(a)
-            log(day + ' 智点云兼容输出 ' + str(line) + ' / ' + str(len(rows)))
+                    done += len(a)
+                    log.tick(done / count)
     if nplot:
         parts[detail] = nplot
-    if not nplot:
-        (out / 'preview').rmdir()
-    # Verify both representations against the source, in original pulse order.
-    log(day + ' 正在逐点回读分航带和试验区 LAS')
+    return h, parts
+
+
+def _read_back(datafile, out, split, detail, h, count, nplot, log):
+    """Compare the strip files and the sample with the classified cloud, in original pulse order."""
+    dt = h.point_format.dtype()
+    read = seen = 0
     with ExitStack() as stack:
         inp = stack.enter_context(laspy.open(datafile))
-        dt = pf.dtype()
         subset = stream(stack, out / detail, nplot, h) if nplot else None
-        read = 0
-        seen = 0
         for name, row in split.items():
-            remains = parts[name]
+            remains = int(row['clean'])
             with ExitStack() as chunk:
                 piece = stream(chunk, out / name, remains, h)
                 while remains:
@@ -249,39 +294,8 @@ def export(path, log=print):
                         seen += len(part)
                     read += n
                     remains -= n
+                    log.tick(read / count)
                 if piece.read(1):
                     raise ValueError('分带点数过多')
         if read != count or seen != nplot or (subset and subset.read(1)):
             raise ValueError('回读总点数不一致')
-    if source != stamp([datafile, path / 'summary.json', path / 'verification.json']):
-        raise ValueError('主文件已变化')
-    files = {k: dict(points=v, bytes=(out / k).stat().st_size) for k, v in parts.items()}
-    data = dict(
-        state='passed',
-        created=clock(),
-        date=day,
-        name=tag,
-        source=source,
-        flights=[r['flight'] for r in m['legs']],
-        format='LAS 1.2 / 3',
-        record_size=34,
-        epsg=4547,
-        gps_time='week seconds',
-        points=count,
-        strips=len(split),
-        sample_points=nplot,
-        delivery='strips-v1',
-        detail=detail if nplot else None,
-        files=files,
-        checked_fields=list(COPY)
-        + ['classification', 'return_number', 'number_of_returns', 'flags', 'scan_angle (rounded degree)'],
-    )
-    note = instructions(day, datafile, data['detail'], data['strips'])
-    (out / '导入说明.txt').write_text(note, encoding='utf-8-sig')
-    save_json(out / 'check.json', data)
-    out.rename(root)
-    save_json(path / 'smartpoint.json', data)
-    if old(path) != data:
-        raise RuntimeError('发布后的 LAS 目录核对失败')
-    log(day + ' 智点云兼容文件已通过回读 ' + str(count) + ' 点，试验区 ' + str(nplot) + ' 点')
-    return data

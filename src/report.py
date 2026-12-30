@@ -2,9 +2,9 @@
 
 import base64
 import colorsys
+import json
 from html import escape
 from io import BytesIO
-import json
 from pathlib import Path
 
 import numpy as np
@@ -158,11 +158,12 @@ def write_viewer(folder, context, output="report.html"):
         if info.get("leveling"):
             join = info.get("cross_profile", {})
             if join.get("applied"):
-                model = "横向高差和沿航向剩余高差" if join.get("along_nodes") else "横向高差"
+                curves = [name for key, name in (("nodes", "横向"), ("along_nodes", "沿航向")) if join.get(key)]
                 text += (
                     f"以架次 {escape(join['reference'][-5:])} 为相对高程参考。"
-                    f"架次 {escape(join['target'][-5:])} 按共同格网的{model}曲线改正。"
-                    "该高差用于检查拼接一致性，不能代表绝对精度。"
+                    f"架次 {escape(join['target'][-5:])} 整体改正 {100 * join['offset_m']:+.1f} 厘米"
+                    + (f"，共同范围内再按{'和'.join(curves)}剩余高差曲线改正。" if curves else "。")
+                    + "该高差用于检查拼接一致性，不能代表绝对精度。"
                 )
             else:
                 text += "未采用额外的跨架次高程改正。"

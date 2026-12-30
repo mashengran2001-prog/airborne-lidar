@@ -99,6 +99,9 @@ const active=(group,tag,value)=>Array.from(byId(group).querySelectorAll('button'
 function load(){
  if(!current.rain)scope='all';
  byId('scopes').querySelector('[data-scope="rain"]').disabled=!current.rain;
+ // Without an image of the same day every point would be grey, so start with the heights.
+ byId('modes').querySelector('[data-mode="rgb"]').disabled=!current.kind;
+ if(!current.kind&&mode==='rgb')mode='z';
  active('scopes','scope',scope);active('modes','mode',mode);
  byId('back').href='index.html#'+current.id;byId('datafile').href=(current.dir||current.id)+'/classified.las';
  location.hash=current.id;

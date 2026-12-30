@@ -1,13 +1,19 @@
 """Local georeferenced images only. No points are shifted to match imagery."""
 
+import datetime
+import hashlib
+import json
+import math
 from pathlib import Path
-import hashlib, json, math
+
 import numpy as np
 import rasterio as rio
-from rasterio.warp import transform_bounds, reproject, Resampling
-from rasterio.transform import from_origin, Affine
-from field_sources import HOME, clock, load, stamp, save_json
-from runtime_portable import PROFILE
+from rasterio.transform import Affine, from_origin
+from rasterio.warp import Resampling, reproject, transform_bounds
+
+from field_sources import clock
+from runtime_portable import HOME, PROFILE
+from store import read, save_report, stamp
 
 FALLBACK = {}
 
@@ -16,8 +22,6 @@ def archive_image(day, root=None):
     if not PROFILE.get('rgb_root') or not PROFILE.get('rgb_template'):
         return None
     root = Path(PROFILE['rgb_root'])
-    import datetime
-
     if len(day) != 8 or not day.isdigit():
         return None
     try:
@@ -52,9 +56,9 @@ def prepare(spec, cache, log):
     state = folder / 'ortho.json'
     if (
         state.is_file()
-        and load(state)['spec'] == spec
+        and read(state)['spec'] == spec
         and path.exists()
-        and path.stat().st_size == load(state)['bytes']
+        and path.stat().st_size == read(state)['bytes']
     ):
         return folder
     p = Path(spec['input'][0]['path'])
@@ -125,14 +129,14 @@ def prepare(spec, cache, log):
             bytes=path.stat().st_size,
             time=clock(),
         )
-        save_json(state, result)
+        save_report(state, result)
         log('已核对正射影像非黑像元', n)
         return folder
 
 
 class ColorMap:
     def __init__(self, folder, surf):
-        self.meta = load(folder / 'ortho.json')
+        self.meta = read(folder / 'ortho.json')
         self.map = np.load(folder / 'rgb.npy', mmap_mode=None if self.meta['bytes'] <= 2 * 1024**3 else 'r')
         self.x = int(round((surf.x0 - self.meta['left']) * 1000))
         self.y = int(round((self.meta['top'] - surf.y0) * 1000))
@@ -159,7 +163,7 @@ def point_scene(day):
     f = HOME / 'imagery' / (day + '_ms.tif')
     meta = f.with_suffix('.json')
     if f.exists() and meta.exists():
-        m = load(meta)
+        m = read(meta)
         if (
             m.get('state') != 'passed'
             or m.get('day') != day

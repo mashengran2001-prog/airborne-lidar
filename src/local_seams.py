@@ -3,17 +3,16 @@ Only real complete 25 cm source cells can replace the original assignment.
 No changes to coordinates, trajectory, ground classification, or source files.
 """
 
-from pathlib import Path
 import numpy as np
-from scipy import ndimage as ndi
 import rasterio
-from field_sources import Surface, file_check, load
-from seam_choice import opposite_heights
+from scipy import ndimage as ndi
+
+from field_sources import Surface, file_check
+from store import read
 
 
 def load_registered(folder):
-    folder = Path(folder)
-    plan = load(folder / 'plan.json')
+    plan = read(folder / 'plan.json')
     file_check(plan)
     s = Surface(plan)
 
@@ -33,9 +32,16 @@ def load_registered(folder):
     h = band('dem', 0.5, s.half)
     dem = np.rint((h.astype('f8') - s.off[2]) * 1000).astype('i4')
     dem[support == 0] = 0
-    if np.any((owner > len(plan['parts']))) or not np.isfinite(h[support > 0]).all():
+    if np.any(owner > len(plan['parts'])) or not np.isfinite(h[support > 0]).all():
         raise ValueError('invalid owner or ground')
     return s, owner, dem, support
+
+
+def opposite_heights(dem, y, x):
+    """Twice the height that each pair of opposite neighbours predicts for a cell, as exact integers."""
+    return np.stack(
+        [dem[y - dy, x - dx].astype('i8') + dem[y + dy, x + dx] for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1))]
+    )
 
 
 def contact(owner):
@@ -88,7 +94,7 @@ def estimate(packed, allowance):
     return cells, q, centre
 
 
-def improve(s, owner, dem, support, log=print):
+def improve(s, owner, dem, support, log):
     file_check(s.plan)
     if s.shape != owner.shape or s.half != dem.shape or s.half != support.shape:
         raise ValueError('incompatible shapes')
@@ -111,8 +117,9 @@ def improve(s, owner, dem, support, log=print):
     dc = ndi.sobel(smooth, axis=1)[y, x] / 8
     allowance = np.rint(np.minimum(0.55 * np.hypot(dr, dc), 115)).astype('i4')
     allowance[~ndi.minimum_filter(support > 0, 5)[y, x]] = 0
-    log('seam ground cells', len(x))
-    for part in s.plan['parts']:
+    log(f'比较航带交界处的 {len(x):,} 个地面格网')
+    for k, part in enumerate(s.plan['parts']):
+        log.tick(k / len(s.plan['parts']))
         line = int(part['line'])
         would_cut = ((ext != line) & contacts).sum(axis=0)
         eligible = ((ext == line) & contacts).any(axis=0) & (would_cut <= cuts)
@@ -145,7 +152,6 @@ def improve(s, owner, dem, support, log=print):
         current[use] = line
         best[use] = cost[win]
         report['available'] += int(valid.sum())
-        log('line', line, 'compatible', int(valid.sum()), 'closer', len(use))
     use = current > 0
     new = owner.copy()
     for j, i in ((0, 0), (0, 1), (1, 0), (1, 1)):

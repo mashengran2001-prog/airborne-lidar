@@ -1,17 +1,18 @@
 """Decode Livox Avia LVX 1.1 triple returns and georeference each pulse at its firing time."""
 
-from collections import Counter
-from dataclasses import dataclass
-from pathlib import Path
 import struct
 import xml.etree.ElementTree as ET
+from collections import Counter
+from dataclasses import dataclass
 
 import laspy
 import numpy as np
 from pyproj import CRS, Proj
 from scipy.spatial.transform import Rotation
 
-from navigation import A, ECC2
+from navigation import ECC2, A
+from records import Columns, Header
+from runtime_portable import PROFILE
 from survey import LVX_HEADER, LVX_PACKET, PULSE_SECONDS, lvx_time
 
 RETURN = np.dtype([("xyz", "<i4", 3), ("strength", "u1"), ("tag", "u1")])
@@ -29,8 +30,6 @@ PACKET = np.dtype(
     ]
 )
 PULSE_TIME = np.arange(30, dtype="f8") * PULSE_SECONDS
-from runtime_portable import DEVICE as DEFAULT_DEVICE, PROFILE
-
 DEFAULT_FOV = 35.0
 
 
@@ -42,14 +41,23 @@ class Mount:
     optics: np.ndarray
 
 
-def read_mount(file, serial):
-    root = ET.parse(file).getroot()
+def read_device(file):
+    """The parameters of a D-LiDAR2000 in an XML or FMP file. Raises ValueError for any other file."""
+    try:
+        root = ET.parse(file).getroot()
+    except (ET.ParseError, UnicodeDecodeError):
+        raise ValueError("检校文件无法读取，请选择本机 D-LiDAR2000 的设备参数 XML 或 FMP") from None
     device = root if root.tag == "Device" else root.find(".//Device")
     if device is None or device.findtext("DeviceType") != "D-LiDAR2000":
-        raise ValueError("检校文件中缺少 D-LiDAR2000 设备参数")
+        raise ValueError("检校文件中没有 D-LiDAR2000 的设备参数，请重新选择")
+    return device
+
+
+def read_mount(file, serial):
+    device = read_device(file)
     name = device.findtext("DeviceID")
     if name in PROFILE.get('devices', {}) and serial != PROFILE['devices'][name]:
-        raise ValueError(f"当前检校文件对应的扫描头与 LVX 中的 {serial} 不一致")
+        raise ValueError(f"检校文件属于另一台扫描头，与 LVX 中的序列号 {serial} 不一致")
     axes = [int(device.findtext("DeviceCoordinate/Direction" + x)) for x in "XYZ"]
     if axes != [5, 4, 1]:
         raise ValueError(f"本机载荷安装方向为 [5, 4, 1]，实际文件为 {axes}")
@@ -88,6 +96,22 @@ def packets(path):
                 yield data
                 group.clear()
                 payload_size = 0
+
+
+def estimate_returns(paths, sample=400):
+    """Number of valid returns in some strip files, extrapolated from the first packets of each."""
+    total = 0.0
+    for path in paths:
+        with path.open("rb") as f:
+            f.seek(LVX_HEADER)
+            start, end = struct.unpack("<2Q", f.read(16))
+            f.seek(LVX_HEADER + 24)
+            length = min(end - start - 24, sample * LVX_PACKET)
+            data = np.frombuffer(f.read(max(0, length - length % LVX_PACKET)), dtype=PACKET)
+        if len(data):
+            share = np.count_nonzero(data["returns"]["xyz"][..., 0] > 0) / len(data)
+            total += share * (path.stat().st_size - LVX_HEADER) / LVX_PACKET
+    return int(total)
 
 
 def packet_times(pkts, expected_week):
@@ -182,7 +206,7 @@ class Mapping:
         return xyz
 
     def header(self):
-        header = laspy.LasHeader(point_format=6, version="1.4")
+        header = Header(point_format=6, version="1.4")
         header.scales = np.full(3, 0.001)
         header.offsets = self.offsets
         header.system_identifier = "D-LiDAR2000"
@@ -191,15 +215,22 @@ class Mapping:
         return header
 
 
-def write_strip(mapping, paths, strip, week, target):
+def write_strip(mapping, paths, strip, week, target, header, note):
+    """Georeference one strip into a temporary LAS file.
+
+    Returns the strip record and the columns for its cell statistics, so the file is not read again.
+    `note(bytes)` is called for every decoded block and may raise to stop the work.
+    """
     counts = Counter()
     first, last = None, None
     if not 1 <= strip <= 65535:
         raise ValueError("航带编号超出 LAS 的记录范围")
-    header = mapping.header()
+    fmt = header.point_format
+    blocks = []
     with laspy.open(target, mode="w", header=header) as out:
         for path in paths:
             for group in packets(path):
+                note(group.nbytes)
                 times = packet_times(group, week)
                 if first is None:
                     first = float(times[0])
@@ -213,26 +244,29 @@ def write_strip(mapping, paths, strip, week, target):
                     continue
                 t, sensor, angle, selected, n, ordinal = result
                 xyz = mapping.locate(t, sensor)
-                rec = laspy.ScaleAwarePointRecord.zeros(len(t), header=header)
                 integer = np.rint((xyz - mapping.offsets) * 1000)
                 if np.abs(integer).max() > 2147483647:
                     raise ValueError("扫描坐标超出毫米级 LAS 的可表示范围")
-                rec.X, rec.Y, rec.Z = integer.astype("i4").T
-                rec.gps_time = t
-                rec.intensity = selected["strength"].astype("u2") * 256
-                rec.scan_angle = np.rint(angle / 0.006).astype("i2")
-                rec.point_source_id[:] = strip
-                rec.user_data = selected["tag"]
-                rec.classification[:] = 1
-                rec.return_number = ordinal
-                rec.number_of_returns = n
-                out.write_points(rec)
+                a = np.zeros(len(t), fmt.dtype())
+                a["X"], a["Y"], a["Z"] = xyz_mm = integer.astype("i4").T
+                a["gps_time"] = t
+                strength = selected["strength"].astype("u2") * 256
+                a["intensity"] = strength
+                scan = np.rint(angle / 0.006).astype("i2")
+                a["scan_angle"] = scan
+                a["point_source_id"] = strip
+                a["user_data"] = selected["tag"]
+                a["classification"] = 1
+                a["bit_fields"] = ordinal | n << 4
+                out.write_points(laspy.PackedPointRecord(a, fmt))
+                blocks.append([*(v.copy() for v in xyz_mm), strength, np.abs(scan.astype("i4")).astype("u2"), t])
     if counts["points"] == 0:
         raise ValueError(f"航带 {strip} 无有效回波")
-    return {
+    entry = {
         **counts,
         "strip": strip,
         "first_s": first,
         "last_s": last + PULSE_TIME[-1],
         "files": [str(x) for x in paths],
     }
+    return entry, Columns.join(blocks)

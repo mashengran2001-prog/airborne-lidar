@@ -1,7 +1,11 @@
 """Relative same-day height joining on shared observations only. Never moves XY."""
 
 from __future__ import annotations
+
 import numpy as np
+
+# Joined clouds are only reused if the same model was used for them.
+MODEL = "offset-across-along"
 
 
 def extension_area(first, second, common_m2):
@@ -44,6 +48,8 @@ def profile_mm(e, n, profile):
     e0, n0, re, rn = profile["axis"]
     u = (e - e0) * re + (n - n0) * rn
     change = _predict(u, profile["nodes"])
+    # The offset between two flights holds for the whole flight, not only where both were measured.
+    change += round(profile.get("offset_m", 0.0) * 1000)
     if profile.get("along_nodes"):
         v = (e - e0) * rn - (n - n0) * re
         change += _predict(v, profile["along_nodes"])
@@ -63,16 +69,27 @@ def _improves(before, after):
     return after["median_abs_m"] < before["median_abs_m"] and after["p95_abs_m"] <= before["p95_abs_m"]
 
 
+def _offset(z):
+    return round(float(np.median(z)), 3)
+
+
 def fit_profile(dz, transform, first, second):
-    """A common correction for every strip of the smaller survey leaves its internal seams unchanged."""
+    """A common correction for every strip of the smaller survey leaves its internal seams unchanged.
+
+    Three steps, each kept only if it reduces the differences in held-out 50 m blocks in both
+    directions: one constant offset for the whole target flight, a profile across the flight lines
+    and, for a flight that extends beyond the common area, a slow change along the lines. The last
+    two fade to zero at the edge of the common area. The offset does not, so there is no step there.
+    """
     target, reference, sign = (
         (second, first, -1.0) if first["grid"]["area_m2"] >= second["grid"]["area_m2"] else (first, second, 1.0)
     )
     info = dict(
+        model=MODEL,
         applied=False,
         reference=reference["flight"],
         target=target["flight"],
-        method="cross-track median of common cell height differences",
+        method="constant offset and cross-track median of common cell height differences",
         step_m=max(4.0, transform.a),
     )
     vectors = np.array(list(target["strip_geometry"].values()))[:, 2:]
@@ -89,49 +106,64 @@ def fit_profile(dz, transform, first, second):
     along = (e - e0) * rn - (n - n0) * re
     # Hold out entire 50 m blocks. Compare only measured cells, in both directions.
     side = (np.floor(e / 50) + np.floor(n / 50)) % 2 == 1
-    tests = []
-    extension = extension_area(first, second, len(z) * transform.a**2)
-    extra = []
     if not np.any(side) or np.all(side):
         return dict(info, reason="重叠范围不足以留出独立的 50 米区域")
-    for keep in (side, ~side):
-        nodes = _profile(u[keep], z[keep], along[keep], transform.a)
-        check = z[~keep]
-        after = check - _predict(u[~keep], nodes) * 0.001
-        tests.append(dict(before=_stats(check), after=_stats(after)))
-        if extension:
-            # Estimate the residual on training cells only. Reuse the 50 m
-            # along-track support and require observations on both sides.
-            residual = z[keep] - _predict(u[keep], nodes) * 0.001
-            drift = _profile(along[keep], residual, u[keep], transform.a, width=50.0)
-            value = after - _predict(along[~keep], drift) * 0.001
-            extra.append(dict(before=tests[-1]["after"], after=_stats(value)))
-    info["held_blocks"] = tests
-    if not all(_improves(t["before"], t["after"]) for t in tests):
+    halves = (side, ~side)
+    extension = extension_area(first, second, len(z) * transform.a**2)
+
+    def stage(fit, before):
+        """Fit on one half and test on the other, both ways, then on all cells.
+
+        `before` holds the residuals of the previous step for every half and for all cells.
+        Returns the accepted model, its residuals and the record of the test.
+        """
+        tests, after = [], []
+        for keep, rest in zip(halves, before):
+            change = fit(rest[keep], keep)[1]
+            after.append(rest - change)
+            tests.append(dict(before=_stats(rest[~keep]), after=_stats(after[-1][~keep])))
+        everything = np.ones(len(z), bool)
+        model, change = fit(before[2], everything)
+        after.append(before[2] - change)
+        whole = dict(before=_stats(before[2]), after=_stats(after[2]))
+        passed = all(_improves(t["before"], t["after"]) for t in [*tests, whole])
+        return (
+            (model if passed else None),
+            (after if passed else before),
+            dict(applied=passed, held_blocks=tests, all_cells=whole),
+        )
+
+    def constant(values, keep):
+        value = _offset(values)
+        return value, value
+
+    def across(values, keep):
+        nodes = _profile(u[keep], values, along[keep], transform.a)
+        return nodes, _predict(u, nodes) * 0.001
+
+    def drift(values, keep):
+        nodes = _profile(along[keep], values, u[keep], transform.a, width=50.0)
+        return nodes, _predict(along, nodes) * 0.001
+
+    rest = [z, z, z]
+    offset, rest, info["offset_validation"] = stage(constant, rest)
+    nodes, rest, info["across_validation"] = stage(across, rest)
+    if offset is None and nodes is None:
         return dict(info, reason="留出区的高差未同时改善，保留各架次的单独平差结果")
-    nodes = _profile(u, z, along, transform.a)
-    result = _stats(z - _predict(u, nodes) * 0.001)
-    if not _improves(_stats(z), result):
-        return dict(info, reason="全幅共同格网高差未改善")
     info.update(
         applied=True,
         axis=[e0, n0, float(re), float(rn)],
-        nodes=nodes,
+        offset_m=offset or 0.0,
+        nodes=nodes or [],
         axis_fields=["east_m", "north_m", "right_east", "right_north"],
         node_fields=["across_m", "correction_m"],
     )
     if extension:
-        info["along_validation"] = dict(step_m=50.0, held_blocks=extra, baseline=result, applied=False)
-        if all(_improves(t["before"], t["after"]) for t in extra):
-            residual = z - _predict(u, nodes) * 0.001
-            drift = _profile(along, residual, u, transform.a, width=50.0)
-            final = _stats(residual - _predict(along, drift) * 0.001)
-            info["along_validation"]["candidate"] = final
-            if _improves(result, final):
-                info.update(
-                    along_nodes=drift,
-                    along_node_fields=["along_m", "correction_m"],
-                    method="cross-track median and verified along-track residual on extension",
-                )
-                info["along_validation"]["applied"] = True
+        nodes, rest, info["along_validation"] = stage(drift, rest)
+        if nodes:
+            info.update(
+                along_nodes=nodes,
+                along_node_fields=["along_m", "correction_m"],
+                method=info["method"] + ", verified along-track residual on extension",
+            )
     return info

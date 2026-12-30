@@ -1,12 +1,21 @@
 """Terrain rasters, contour geometry and independent point checks in EPSG:4547, ellipsoid heights."""
 
-import math, csv
+import csv
+import math
 from pathlib import Path
+
+import contourpy
 import numpy as np
-import contourpy, shapefile, pyproj, rasterio as rio
+import pyproj
+import rasterio as rio
+import shapefile
 from rasterio.transform import from_origin
-from field_sources import Surface, HOME, stamp
+
+from field_sources import Surface
 from field_terrain import MISSING
+from parallel import threads
+from runtime_portable import HOME
+from store import stamp
 
 
 def write_table(file, rows, columns=None):
@@ -16,7 +25,8 @@ def write_table(file, rows, columns=None):
         w.writerows(rows)
 
 
-def write_rasters(plan, work, grids, out, log):
+def write_rasters(plan, selection, grids, out, log, complete=True):
+    """Write and read back the grids. The first pass before boundary refinement needs only four of them."""
     s = Surface(plan)
     descriptions = {}
 
@@ -38,6 +48,7 @@ def write_rasters(plan, work, grids, out, log):
             blockxsize=256,
             blockysize=256,
             compress='deflate',
+            num_threads=threads(),
             predictor=3 if x.dtype.kind == 'f' else 2,
             bigtiff='IF_SAFER',
         ) as ds:
@@ -60,19 +71,19 @@ def write_rasters(plan, work, grids, out, log):
     def metres(z):
         return np.where(z == MISSING, -9999.0, 1000.0 + z.astype('f8') * 0.001).astype('f4')
 
-    log('导出地面模型、表面模型、离地高度与实测支持范围')
     dem = grids['dem']
-    dsm = grids['dsm']
     write('dem', metres(dem), 0.5, -9999, 'Ground, ellipsoid height (m)')
-    write('dsm', metres(dsm), 0.5, -9999, 'Highest accepted primary echo (m)')
-    known = (dsm != MISSING) & (dem != MISSING)
-    hag = np.full(dem.shape, -9999.0, 'f4')
-    hag[known] = (dsm[known] - dem[known]) * 0.001
-    write('height', hag, 0.5, -9999, 'Surface minus ground (m), signed')
+    if complete:
+        dsm = grids['dsm']
+        write('dsm', metres(dsm), 0.5, -9999, 'Highest accepted primary echo (m)')
+        known = (dsm != MISSING) & (dem != MISSING)
+        hag = np.full(dem.shape, -9999.0, 'f4')
+        hag[known] = (dsm[known] - dem[known]) * 0.001
+        write('height', hag, 0.5, -9999, 'Surface minus ground (m), signed')
     write('dem_source', grids['support'], 0.5, 0, '1 measured ground, 2 TIN interpolation')
-    for key, text in [('owner', 'Selected flight line ID'), ('cover', 'Number of measured flight lines')]:
-        write(key, np.load(work / (key + '.npy'), mmap_mode='r'), 0.25, 0, text)
-    log('六份栅格的格网值、投影和有效范围回读一致')
+    write('owner', selection.owner, 0.25, 0, 'Selected flight line ID')
+    write('cover', selection.cover, 0.25, 0, 'Number of measured flight lines')
+    log(f'{len(descriptions)} 份栅格的格网值、投影和有效范围回读一致')
     return descriptions
 
 
@@ -99,7 +110,7 @@ def contours(plan, grids, out, log):
     z = np.ma.array(g.astype('f8') * 0.001 + 1000.0, mask=g == MISSING)
     low = math.ceil(z.min())
     high = math.floor(z.max())
-    log('沿实测及三角插值地面提取一米等高线', low, high)
+    log(f'提取 1 米等高线，{low} 至 {high} 米')
     cg = contourpy.contour_generator(x=X, y=Y, z=z, corner_mask=False, name='serial', line_type='Separate')
     name = out / 'contours'
     n = nodes = vertices = 0
@@ -154,7 +165,7 @@ def contours(plan, grids, out, log):
         and test.endswith(b'\nEOF\n')
     ):
         raise ValueError('DXF 或 SHP 回读不符')
-    log('等高线回读完成', n, '条', nodes, '顶点')
+    log(f'等高线回读一致，{n:,} 条，{nodes:,} 个顶点')
     return dict(
         interval_m=1,
         low_m=low,

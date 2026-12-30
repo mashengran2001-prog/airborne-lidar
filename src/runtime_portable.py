@@ -1,10 +1,11 @@
 """Local configuration and storage for the stand-alone executable."""
 
+import json
+import os
+import sys
 from pathlib import Path
-import os, sys, json, tempfile, ctypes
-from datetime import datetime
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 FROZEN = bool(getattr(sys, 'frozen', False))
 UI = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 EXE = Path(sys.executable).resolve()
@@ -29,7 +30,17 @@ def path_of(key, fallback):
     return Path(fallback).resolve()
 
 
-HOME = path_of('workspace', BASE / 'workspace')
+def chosen_workspace():
+    """(folder, None) if the user has moved the workspace, (None, folder) if that folder is not there now."""
+    try:
+        path = Path(json.loads((BASE / 'location.json').read_text(encoding='utf-8'))['workspace'])
+        return (path, None) if path.is_dir() else (None, path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+CHOSEN, MISSING_WORKSPACE = chosen_workspace()
+HOME = path_of('workspace', CHOSEN or BASE / 'workspace')
 STATE = path_of('state', HOME / 'portable_state')
 if not STATE.is_relative_to(HOME) or STATE == HOME:
     raise ValueError('无效的本地任务目录')
@@ -60,7 +71,7 @@ def cli(folder, kind):
     return ([str(EXE)] if FROZEN else [str(EXE), '-X', 'utf8', str(UI / 'entry.py')]) + ['--' + kind, str(folder)]
 
 
-def child_environment(detach=False):
+def child_environment():
     env = os.environ.copy()
     for key in (
         'PYTHONPATH',

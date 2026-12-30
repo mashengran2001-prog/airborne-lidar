@@ -1,33 +1,36 @@
-from runtime_portable import PROFILE, ZONE
-
 """Verified, self-contained copies in a fresh subdirectory on the selected drive."""
-from pathlib import Path
+
 import hashlib
+import html
 import json
 import os
 import shutil
-import html
-import csv
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import laspy
 import numpy as np
 import rasterio
+
 import field_build as fb
-import field_view as fv
 import field_cloud
-import field_delivery as fd
 import field_sources as source
+import field_view as fv
 from field_products import write_table
-from project_ui import HOME, UI, PROJECT, KNOWN, now, load, save, checked_output
+from jobs import checked_output
+from parallel import prefetch
+from runtime_portable import HOME, KNOWN, PROFILE, UI, ZONE
+from space import size_text
+from store import load, now, save, stamp
+
+BLOCK = 8 * 1024**2
+# Everything that belongs to a result. Locks, temporary files and internal export notes stay behind.
+SUFFIXES = set('.las .csv .out .json .png .webp .js .tif .html .dbf .shp .cpg .dxf .prj .shx'.split())
 
 
 def ensure(v, msg):
     if not v:
         raise RuntimeError(msg)
-
-
-def digest(path):
-    with path.open('rb') as r:
-        return hashlib.file_digest(r, 'sha256').hexdigest()
 
 
 def current(root):
@@ -38,14 +41,60 @@ def current(root):
     }
 
 
+def belongs(path):
+    return path.is_file() and path.name != 'smartpoint.json' and path.suffix.lower() in SUFFIXES
+
+
+def visible_assets(m):
+    """The same-day visible composite used for colours, with its processing note."""
+    color = m['request']['color']
+    if color['kind'] not in (2, 3):
+        return []
+    same = color.get('supplement') or color['scene']
+    image = HOME / 'imagery' / (m['date'] + '_ms.tif')
+    assets = [image, image.with_suffix('.json')]
+    if same['date'] != m['date'] or same['input'] != stamp(assets):
+        raise ValueError('对应的同日多光谱影像与成果记录不一致 ' + m['date'])
+    return [(p, 'products/' + p.name) for p in assets]
+
+
 class Output:
-    def __init__(self, root, batch):
+    """Copies files into the result folder. Each copy is flushed, read back and compared by SHA-256."""
+
+    def __init__(self, root, log, total):
         self.root = root
-        self.log = batch.update
+        self.log = log
+        self.total = max(1, 2 * total)
+        self.done = 0
         self.files = {}
+        # Hashing runs beside the disk access. One thread keeps the blocks in order.
+        self.hashing = ThreadPoolExecutor(1, thread_name_prefix='lidar-hash')
+
+    def advance(self, size):
+        self.done += size
+        self.log.tick(self.done / self.total)
+
+    def blocks(self, path):
+        with path.open('rb') as f:
+            while block := f.read(BLOCK):
+                yield block
+
+    def digest(self, path, write=None):
+        """SHA-256 of a file. With `write`, every block is also passed on while it is hashed."""
+        code = hashlib.sha256()
+        pending = None
+        for block in prefetch(self.blocks(path)) if path.stat().st_size > BLOCK else self.blocks(path):
+            if pending:
+                pending.result()
+            pending = self.hashing.submit(code.update, block)
+            if write:
+                write(block)
+            self.advance(len(block))
+        if pending:
+            pending.result()
+        return code.hexdigest()
 
     def file(self, src, rel, edit=None, expected=None):
-        src = Path(src)
         out = self.root / rel
         ensure(
             src.is_file() and src.resolve() == src and (src.is_relative_to(HOME) or src.is_relative_to(KNOWN)),
@@ -56,51 +105,27 @@ class Output:
             '输出文件已存在或路径异常 ' + str(out),
         )
         out.parent.mkdir(parents=True, exist_ok=True)
-        before = source.stamp([src])
-        code = hashlib.sha256()
+        before = stamp([src])
         if before[0]['bytes'] > 1024**3:
-            self.log('正在保存 ' + str(rel) + '  ' + format(before[0]['bytes'] / 1e9, '.2f') + ' GB')
+            self.log(f"正在保存 {rel}  {size_text(before[0]['bytes'])}")
         with out.open('xb') as dst:
             if edit:
                 text = edit(src.read_text(encoding='utf-8-sig')).encode('utf8')
                 dst.write(text)
-                code.update(text)
+                code = hashlib.sha256(text).hexdigest()
+                self.advance(before[0]['bytes'])
             else:
-                with src.open('rb') as inp:
-                    for chunk in iter(lambda: inp.read(8 * 1024**2), b''):
-                        dst.write(chunk)
-                        code.update(chunk)
+                code = self.digest(src, dst.write)
             dst.flush()
             os.fsync(dst.fileno())
-        ensure(before == source.stamp([src]) and digest(out) == code.hexdigest(), '文件回读校验失败 ' + str(out))
+        ensure(before == stamp([src]) and self.digest(out) == code, '文件回读校验失败 ' + str(out))
         if expected:
-            ensure(expected == code.hexdigest(), '存档记录与当前文件不一致 ' + str(src))
-        self.files[Path(rel).as_posix()] = dict(bytes=out.stat().st_size, sha256=code.hexdigest())
+            ensure(expected == code, '存档记录与当前文件不一致 ' + str(src))
+        self.files[Path(rel).as_posix()] = dict(bytes=out.stat().st_size, sha256=code)
 
     def tree(self, folder, rel, edit=None, hashes=None):
         for p in sorted(folder.rglob('*')):
-            if (
-                p.is_file()
-                and p.name != 'smartpoint.json'
-                and p.suffix.lower()
-                in {
-                    '.las',
-                    '.csv',
-                    '.out',
-                    '.json',
-                    '.png',
-                    '.webp',
-                    '.js',
-                    '.tif',
-                    '.html',
-                    '.dbf',
-                    '.shp',
-                    '.cpg',
-                    '.dxf',
-                    '.prj',
-                    '.shx',
-                }
-            ):
+            if belongs(p):
                 key = p.relative_to(folder)
                 expected = (hashes or {}).get(key.as_posix(), {}).get('sha256')
                 self.file(p, Path(rel) / key, edit if p.name == 'report.html' else None, expected)
@@ -116,7 +141,7 @@ def install_originals(writer, items, base, names):
         writer.log(name + ('  保存平差结果' if is_adj else '  保存原值和解算轨迹'))
         source.checked(path, m)
 
-        def link(s):
+        def link(s, name=name):
             return s.replace(
                 'a.href="../"+encodeURIComponent(m.raw_directory)+"/report.html";',
                 'a.href="../../raw/' + name[-5:] + '/report.html";',
@@ -129,13 +154,7 @@ def install_originals(writer, items, base, names):
     return mapping
 
 
-def install_joint(writer, base, joint, joints, mapping, plan):
-    raw_ids = tuple(
-        Path(next(v['raw'] for v in plan['legs'] if v['flight'] == z['flight'])).name
-        for z in load(HOME / joint['adjusted'] / 'summary.json')['legs']
-    )
-    if raw_ids in joints:
-        joint['raw'] = joints[raw_ids].relative_to(HOME).as_posix()
+def install_joint(writer, base, joint, mapping):
     pair = joint['reference'][-5:] + '_' + joint['second'][-5:]
     for role in ('raw', 'adjusted'):
         if not joint.get(role):
@@ -185,7 +204,6 @@ def first_line(product, trial):
 def install_product(writer, base, plan, prior, ready, items, joints):
     names = {v['flight'] for v in plan['legs']}
     day = plan['date']
-    writer.log(day + '  复制分类点云与智点云分带')
     if prior:
         manifest = load(prior / 'manifest.json')
         product = prior / 'products'
@@ -200,12 +218,12 @@ def install_product(writer, base, plan, prior, ready, items, joints):
     else:
         product, spc, proof = ready
         meta = load(product / 'summary.json')
-        fv.make_assets(product, meta, writer.log)
+        writer.log(day + '  保存分类点云与智点云分带')
         field_cloud.ensure_cloud(product, meta, writer.log)
         preview = proof['detail']
         count = proof['strips']
         writer.tree(product, base / 'products')
-        for src, rel, _ in fd.visible_assets(meta):
+        for src, rel in visible_assets(meta):
             writer.file(src, base / rel)
         for rel in proof['files']:
             kind = 'SmartPointCloud' if rel.startswith('strips/') else 'preview'
@@ -215,7 +233,7 @@ def install_product(writer, base, plan, prior, ready, items, joints):
     meta = load(folder / 'summary.json')
     samples = load(folder / 'view/cloud/samples.json')
     ensure(meta['las']['points'] == samples['input_points'] == samples['samples']['all']['total'], '三维预览来源错误')
-    entry = fv.scene_details(folder, meta)
+    entry = fv.scene_details(folder, meta, joints)
     sid = samples['samples']['all']['id']
     with (folder / 'view/profile.js').open('rb') as file:
         header = file.read(200)
@@ -256,7 +274,7 @@ def install_product(writer, base, plan, prior, ready, items, joints):
             leg[k] = base.as_posix() + '/' + mapping[leg[k]]
     for pair in entry['joints']:
         if pair.get('adjusted'):
-            install_joint(writer, base, pair, joints, mapping, plan)
+            install_joint(writer, base, pair, mapping)
     files = {k.split('/', 1)[1]: v for k, v in writer.files.items() if k.startswith(base.as_posix() + '/')}
     save(
         writer.root / base / 'manifest.json',
@@ -288,10 +306,6 @@ def pages(dest, items):
         if rows:
             write_table(dest / (name + '.csv'), rows)
     main = (UI / 'field_view.html').read_text(encoding='utf8')
-    main = main.replace('<a href="../results.html">原值与平差点云 ↗</a>', '<a href="导入说明.txt">导入说明</a>')
-    main = main.replace('<a href="../算法对照.html">历史成果对照 ↗</a>', '<a href="flights.csv">架次清单</a>')
-    main = main.replace('<a href="../README.md">处理说明与输入格式</a>', '<a href="导入说明.txt">导入说明</a>')
-    main = main.replace('实测格网内按航迹距离选带，', '先按航迹距离选带，再从交界处选取地面衔接更好的实测航带。')
     main = main.replace(
         '__LOCAL_RESULTS__', encode(dict(scenes=items, relief=fv.TERRAIN, height=fv.HAG, classes=fv.CLASS))
     )
@@ -353,33 +367,40 @@ def raw_page(dest, items):
 
 
 def required_bytes(items, groups, joints):
-    # Count actual file sizes. Full-flight exports can exceed 50 GB on one day.
-    roots = {p for p, m in items.values()}
+    """Exact size of all files that will be copied. A full day can exceed 50 GB."""
+    roots = {p for p, _ in items.values()}
     roots.update(joints.values())
     assets = set()
     for _, prior, ready in groups:
         if prior:
             roots.add(prior)
         else:
-            product, spc, proof = ready
-            roots.update((product, spc))
-            assets.update(p for p, _, _ in fd.visible_assets(load(product / 'summary.json')))
+            product, export, _ = ready
+            roots.update((product, export))
+            assets.update(p for p, _ in visible_assets(load(product / 'summary.json')))
     for folder in roots:
-        assets.update(p for p in folder.rglob('*') if p.is_file())
+        assets.update(p for p in folder.rglob('*') if belongs(p))
     return sum(p.stat().st_size for p in assets)
 
 
 def deliver(batch, root, items, groups, joints, total_raw):
+    """Copy all results of one job to `root` and return the record shown in the task list."""
+    log = batch.log
     ensure(checked_output(batch.settings) == root, '成果盘或路径已改变')
     root.mkdir(parents=True, exist_ok=True)
     ensure(root.resolve() == root, '成果位置已变化')
+    for _, prior, ready in groups:
+        if ready:
+            product = ready[0]
+            with log.span(0, 0.12):
+                fv.make_assets(product, load(product / 'summary.json'), log)
     required = required_bytes(items, groups, joints)
     free = shutil.disk_usage(root).free
     if free < required:
         raise OSError(
-            f'成果盘空间不足，预计需要 {required / 1e9:.2f} GB，可用 {free / 1e9:.2f} GB。请另选成果目录，保留复用选项。'
+            f'成果盘空间不足，需要 {size_text(required)}，可用 {size_text(free)}。'
+            '请清理空间或另选成果目录后重试，已完成的计算会直接复用'
         )
-    batch.update(f'本批预计写入 {required / 1e9:.2f} GB，成果盘可用 {free / 1e9:.2f} GB')
     name = '点云_' + batch.folder.name
     target = root / name
     folder = root / ('.' + name + '.writing')
@@ -387,56 +408,30 @@ def deliver(batch, root, items, groups, joints, total_raw):
         not target.exists() and not folder.exists() and not folder.is_symlink() and not folder.is_junction(),
         '有其他同名任务，请重新提交',
     )
+    log(f'写入 {size_text(required)} 到 {target}，成果盘可用 {size_text(free)}', destination=str(target))
     folder.mkdir()
-    ensure(folder.resolve() == folder, '成果目录不可用')
-    writer = Output(folder, batch)
-    batch.update('本批保存至 ' + str(target), destination=str(target), step='export')
-    entries = []
-    count = 0
-    used = set()
-    if groups:
-        for plan, prior, ready in groups:
-            key = plan['date']
-            if key in used:
-                key += '_' + plan['reference'][-5:]
-            ensure(key not in used, '同一测区存在同名架次')
-            used.add(key)
-            item = install_product(writer, Path(key), plan, prior, ready, items, joints)
-            entries.append(item)
-            count += item['las']['points']
-        batch.update('生成离线三维点云和地形页面', step='check')
-        pages(folder, entries)
-        cloud = 'cloud.html'
-    else:
-        for date in sorted({n[:8] for n, a in items}):
-            install_originals(writer, items, Path(date), {n for n, a in items if n.startswith(date)})
-        raw_page(folder, items)
-        count = total_raw
-        first = next(n for n, a in items if not a)
-        cloud = first[:8] + '/raw/' + first[-5:] + '/report.html' if len(items) == 1 else 'index.html'
-    batch.update('核对输出目录、点数和文件清单', step='check')
-    for (n, a), (p, m) in items.items():
-        source.checked(p, m)
-    ensure((folder / cloud).is_file() and (folder / 'index.html').is_file(), '缺少查看页')
-    meta = current(folder)
-    ensure(all(meta[k]['bytes'] == v['bytes'] for k, v in writer.files.items()), '文件大小发生变化')
-    for k, v in writer.files.items():
-        meta[k]['sha256'] = v['sha256']
-    save(
-        folder / '完成记录.json',
-        dict(
-            finished=now(), selected=batch.req['selected'], groups=sorted(used), points=count, raw=total_raw, files=meta
-        ),
-    )
-    ensure(
-        not target.exists()
-        and folder.resolve() == folder
-        and folder.parent == root
-        and target.parent == root
-        and checked_output(batch.settings) == root,
-        '输出位置被占用或改变',
-    )
-    folder.rename(target)
+    try:
+        ensure(folder.resolve() == folder, '成果目录不可用')
+        with log.span(0.12, 1):
+            entries, used, count, cloud, copied = install(folder, log, required, items, groups, joints, total_raw)
+        log('核对输出目录、点数和文件清单', step='check')
+        for p, m in items.values():
+            source.checked(p, m)
+        ensure((folder / cloud).is_file() and (folder / 'index.html').is_file(), '缺少查看页')
+        ensure(checked_output(batch.settings) == root and folder.resolve() == folder, '输出位置被占用或改变')
+        files = current(folder)
+        ensure(all(files[k]['bytes'] == v['bytes'] for k, v in copied.items()), '文件大小发生变化')
+        for k, v in copied.items():
+            files[k]['sha256'] = v['sha256']
+        # Later jobs recognise this result by its flights, its method and the unchanged files.
+        manifest = dict(finished=now(), release=fb.RELEASE, selected=batch.req['selected'], groups=sorted(used))
+        save(folder / '完成记录.json', dict(manifest, points=count, raw=total_raw, files=files))
+        ensure(not target.exists(), '输出位置被占用或改变')
+        folder.rename(target)
+    except BaseException:
+        # The checked originals stay in the workspace, so a half-written copy has no value.
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     ensure((target / '完成记录.json').is_file() and (target / cloud).is_file(), '最终目录核验失败')
     return dict(
         folder=str(target),
@@ -447,5 +442,54 @@ def deliver(batch, root, items, groups, joints, total_raw):
         points=count,
         reused=False,
         anchor=entries[0]['id'] if entries else '',
-        message='已通过回读核验，保存 ' + format(count, ',') + ' 个点',
+        facts=facts(items, entries, count, total_raw, required),
+        message=f'已通过回读核验，保存 {count:,} 个点',
     )
+
+
+def install(folder, log, required, items, groups, joints, total_raw):
+    """Copy the files and write the pages.
+
+    Returns the page entries, day folders, number of points, the page to open first and the copied files.
+    """
+    writer = Output(folder, log, required)
+    try:
+        if not groups:
+            for date in sorted({n[:8] for n, _ in items}):
+                install_originals(writer, items, Path(date), {n for n, _ in items if n.startswith(date)})
+            raw_page(folder, items)
+            first = next(n for n, a in items if not a)
+            single = first[:8] + '/raw/' + first[-5:] + '/report.html'
+            return [], set(), total_raw, single if len(items) == 1 else 'index.html', writer.files
+        entries, used = [], set()
+        for plan, prior, ready in groups:
+            key = plan['date']
+            if key in used:
+                key += '_' + plan['reference'][-5:]
+            ensure(key not in used, '同一测区存在同名架次')
+            used.add(key)
+            entries.append(install_product(writer, Path(key), plan, prior, ready, items, joints))
+        pages(folder, entries)
+        return entries, used, sum(e['las']['points'] for e in entries), 'cloud.html', writer.files
+    finally:
+        writer.hashing.shutdown()
+
+
+def facts(items, entries, count, total_raw, size):
+    """Key figures for the task page."""
+    originals = [m for (_, adjusted), (_, m) in items.items() if not adjusted]
+    rows = [
+        ('架次', str(len(originals))),
+        ('航带', str(sum(len(m['strips']) for m in originals))),
+        ('解算原值', f'{total_raw:,} 点'),
+    ]
+    if entries:
+        rows.append(('去重后', f'{count:,} 点'))
+        rows.append(('实测面积', f"{sum(e['measured'] for e in entries) / 1e4:,.2f} 公顷"))
+        rows.append(('地面点', f"{sum(e['las']['classes']['2'] for e in entries):,}"))
+        pairs = [p for e in entries for p in e['joints'] if p.get('within_cm') is not None]
+        if pairs:
+            worst = max(pairs, key=lambda p: p['final_cm'])
+            rows.append(('跨架次高差中位数', f"{worst['within_cm']:.1f} → {worst['final_cm']:.1f} 厘米"))
+    rows.append(('成果大小', size_text(size)))
+    return rows

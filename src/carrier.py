@@ -1,13 +1,13 @@
 """GPS L1 相邻历元载波相位差。位置锚点来自飞行时已记录的 RTK 固定解。"""
 
+import struct
 from collections import defaultdict
 from dataclasses import dataclass
-import struct
 
 import numpy as np
 
-from navigation import LocalFrame, EARTH_RATE
-from survey import gnss_packets, WEEK
+from navigation import EARTH_RATE, LocalFrame
+from survey import WEEK, gnss_packets
 
 C = 299792458.0
 WAVELENGTH = C / 1575.42e6

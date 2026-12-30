@@ -1,20 +1,21 @@
 """Select one copy of each adjusted flight. Combine only compatible, checked sources."""
 
+import datetime
+import hashlib
+import json
+from dataclasses import dataclass
 from pathlib import Path
-from collections import defaultdict
-import json, os, datetime, hashlib, shutil
+
+import laspy
 import numpy as np
-import laspy, pyproj
+import pyproj
 from scipy.spatial import cKDTree
-from lidar import HOME_DIR as HOME, settings, stamp, save_json
-from catalog import latest
-from combine import sites_compatible, find_existing
 
-PRODUCTS = HOME / 'products'
-
-
-def load(p):
-    return json.loads(p.read_text(encoding='utf-8-sig'))
+from combine import sites_compatible
+from lidar import settings
+from parallel import prefetch, threads
+from runtime_portable import HOME
+from store import read, stamp
 
 
 def clock():
@@ -26,28 +27,28 @@ def relative(p):
 
 
 def checked(p, m):
-    if load(p / 'status.json')['state'] != 'completed':
+    if read(p / 'status.json')['state'] != 'completed':
         raise ValueError('尚未完成 ' + str(p))
     if any((p / f).stat().st_size != n for f, n in m['verified_outputs'].items()):
         raise ValueError('成果大小已改变 ' + str(p))
     if m.get('leveling') or m.get('legs'):
-        proof = load(p / 'point_check.json')
+        proof = read(p / 'point_check.json')
         if proof['state'] != 'passed' or proof['points'] != m['cloud']['points']:
             raise ValueError('缺少逐点核对记录 ' + str(p))
     if m['inputs'] != stamp([Path(x['path']) for x in m['inputs']]):
         raise ValueError('输入已经改变 ' + str(p))
 
 
-def clean_inputs(day):
-    recent = latest()
+def clean_inputs(day, results):
+    """The adjusted result of every flight of one day, or the original one if it has no overlaps."""
     items = []
-    for (name, is_adj), (folder, m) in sorted(recent.items()):
+    for (name, is_adj), (folder, m) in sorted(results.items()):
         if is_adj or name[:8] != day:
             continue
         if m['settings'] != settings() or m['epsg'] != 4547:
             continue
         if m.get('pairs_before'):
-            adj = recent.get((name, True))
+            adj = results.get((name, True))
             if not adj or adj[1].get('raw_directory') != folder.name or adj[1]['settings'] != settings(leveling=True):
                 raise ValueError('未找到与解算原值配对的现行平差版 ' + name)
             checked(folder, m)
@@ -57,9 +58,13 @@ def clean_inputs(day):
     return items
 
 
-def groups(day):
-    """Use each daily flight once. The largest common footprint supplies the vertical reference."""
-    pool = clean_inputs(day)
+def groups(day, results, find_joint):
+    """Use each daily flight once. The largest common footprint supplies the vertical reference.
+
+    `results` maps (flight, adjusted) to (folder, record). `find_joint(jobs)` returns the folder in
+    which two flights are joined, or None if they have no common measured cells.
+    """
+    pool = clean_inputs(day, results)
     result = []
     while pool:
         anchor = max(pool, key=lambda i: i[1]['grid']['area_m2'])
@@ -69,10 +74,10 @@ def groups(day):
             jobs = sorted((anchor, item), key=lambda x: x[1]['flight'])
             if not sites_compatible(jobs[0][1], jobs[1][1]):
                 continue
-            folder = find_existing(jobs)
+            folder = find_joint(jobs)
             if not folder:
                 continue
-            joint = load(folder / 'summary.json')
+            joint = read(folder / 'summary.json')
             checked(folder, joint)
             profile = joint.get('cross_profile', {})
             if profile.get('applied') and (
@@ -210,6 +215,10 @@ class Surface:
         return self._sources[path]
 
     def chunks(self, part, step=1000000):
+        """Yield records with X, Y and Z relative to this grid. Disk access runs ahead in a second thread."""
+        return prefetch(self._chunks(part, step))
+
+    def _chunks(self, part, step):
         dtype, offset, total, shift = self._point_layout(part)
         first = part['start']
         left = part['points']
@@ -273,19 +282,18 @@ class Surface:
             indices = np.flatnonzero(last == line)
             track = self.track(part)
             tree = cKDTree(track, balanced_tree=False, compact_nodes=True)
-            won = 0
             for k in range(0, len(indices), 500000):
                 i = indices[k : k + 500000]
                 qi = np.column_stack(((i % self.nx + 0.5) * 0.25, (i // self.nx + 0.5) * 0.25))
-                dist = tree.query(qi, workers=1)[0].astype('f4')
+                dist = tree.query(qi, workers=threads())[0].astype('f4')
                 take = dist < best[i]
                 ix = i[take]
-                won += len(ix)
                 owner[ix] = line
                 best[ix] = dist[take]
                 cover[i] += 1
             stats.append(dict(line=line, measured=len(indices), track_vertices=len(track)))
-            log('按实测覆盖与轨迹中心线选择航带', line, len(indices))
+            log(f'按离航线的距离选带，航带 {line:04d} 实测 {len(indices):,} 格')
+            log.tick(line / len(self.plan['parts']))
         n = np.bincount(owner, minlength=len(stats) + 1)
         for row in stats:
             row['owned'] = int(n[row['line']])
@@ -293,59 +301,80 @@ class Surface:
         return owner.reshape(self.shape), cover.reshape(self.shape), stats
 
     def pack(self, owner, log):
-        """Sort by 0.5 m cell then by signed integer height, keeping every valid primary echo."""
+        """Cells, counts and heights of the chosen valid returns, by 0.5 m cell and then by height.
+
+        A day can hold several hundred million returns. They are sorted in bands of rows, and each band is
+        released once it is sorted, so the peak stays close to eight bytes per return.
+        """
         owner = owner.ravel()
-        blocks = []
+        rows, width = self.half
+        step = rows // 64 + 1
+        edges = (np.arange(step, rows, step, dtype='u8') * np.uint64(width)) << np.uint64(32)
+        bands = [[] for _ in range(len(edges) + 1)]
         counts = []
-        for part in self.plan['parts']:
+        sign = np.uint32(0x80000000)
+        for i, part in enumerate(self.plan['parts']):
             n = 0
             for ar, x, y, z in self.chunks(part):
                 good = ar['classification'] == 1
                 xx = x[good]
                 yy = y[good]
                 sel = owner[self.primary_index(xx, yy)] == part['line']
-                idx = self.half_index(xx[sel], yy[sel])
-                a = (idx.astype('u8') << 32) | (z[good][sel].view('u4') ^ np.uint32(0x80000000))
-                blocks.append(a)
-                n += len(a)
+                keys = self.half_index(xx[sel], yy[sel]).astype('u8') << np.uint64(32)
+                keys |= z[good][sel].view('u4') ^ sign
+                keys.sort()
+                cuts = np.r_[0, np.searchsorted(keys, edges), len(keys)]
+                for band, first, last in zip(bands, cuts, cuts[1:]):
+                    if last > first:
+                        band.append(keys[first:last].copy())
+                n += len(keys)
             counts.append(n)
-        log('按地形格网和高程归集选中回波', sum(counts))
-        packed = np.concatenate(blocks)
-        del blocks
-        packed.sort()
-        cuts = np.r_[0, np.flatnonzero((packed[1:] ^ packed[:-1]) >> 32) + 1]
-        idx = (packed[cuts] >> 32).astype('i4')
-        n = np.diff(np.r_[cuts, len(packed)]).astype('i4')
-        z = (packed.astype('u4') ^ np.uint32(0x80000000)).view('i4')
-        del packed
-        return idx, n, z, counts
+            log.tick((i + 1) / len(self.plan['parts']))
+        log(f'归集选中的回波，{sum(counts):,} 个')
+        heights = np.empty(sum(counts), 'u4')
+        cells, sizes, at = [], [], 0
+        for i in range(len(bands)):
+            if not bands[i]:
+                continue
+            keys = np.concatenate(bands[i])
+            bands[i] = None
+            keys.sort(kind='stable')  # merges the sorted pieces
+            starts = np.r_[0, np.flatnonzero((keys[1:] ^ keys[:-1]) >> np.uint64(32)) + 1]
+            cells.append((keys[starts] >> np.uint64(32)).astype('i4'))
+            sizes.append(np.diff(np.r_[starts, len(keys)]).astype('i4'))
+            heights[at : at + len(keys)] = keys.astype('u4')
+            at += len(keys)
+        heights ^= sign
+        return np.concatenate(cells), np.concatenate(sizes), heights.view('i4'), counts
 
 
-def measure(plan, work, log):
-    work.mkdir(parents=True, exist_ok=True)
-    token = grid_token(plan)
-    p = work / 'measured.json'
-    if (
-        p.is_file()
-        and load(p).get('token') == token
-        and all((work / (name + '.npy')).exists() for name in ('owner', 'cover', 'ids', 'counts', 'z'))
-    ):
-        file_check(plan)
-        log('复用已核对的实测格网', token)
-        return load(p)
+@dataclass
+class Selection:
+    """One strip chosen for every 25 cm cell, and its valid returns sorted by 50 cm cell and height."""
+
+    owner: np.ndarray
+    cover: np.ndarray
+    ids: np.ndarray
+    counts: np.ndarray
+    z: np.ndarray
+    record: dict
+
+
+def measure(plan, log):
+    """Choose strips by distance to the flight line and collect their returns."""
     file_check(plan)
     surf = Surface(plan)
-    owner, cover, stats = surf.choose(log)
-    ids, n, z, counts = surf.pack(owner, log)
-    for name, a in [('owner', owner), ('cover', cover), ('ids', ids), ('counts', n), ('z', z)]:
-        np.save(work / (name + '.npy'), a)
+    with log.span(0, 0.6):
+        owner, cover, stats = surf.choose(log)
+    with log.span(0.6, 1):
+        ids, n, z, counts = surf.pack(owner, log)
     for i, line in enumerate(stats):
         line['selected'] = counts[i]
     support = (owner > 0).reshape(surf.half[0], 2, surf.half[1], 2).any((1, 3))
     if not np.array_equal(np.flatnonzero(support), ids) or n.sum() != len(z):
         raise RuntimeError('不完全裁切丢失覆盖')
-    out = dict(
-        token=token,
+    record = dict(
+        token=grid_token(plan),
         cells=int(np.count_nonzero(owner)),
         overlap=int(np.count_nonzero(cover > 1)),
         area_m2=int(np.count_nonzero(owner)) * 0.0625,
@@ -355,7 +384,5 @@ def measure(plan, work, log):
         time=clock(),
     )
     file_check(plan)
-    save_json(work / 'plan.json', plan)
-    save_json(p, out)
-    log('航带去冗余后保留所有实测格网', out['cells'], '格', sum(counts), '个有效回波')
-    return out
+    log(f"去除重叠后保留全部 {record['cells']:,} 个实测格网，{sum(counts):,} 个有效回波")
+    return Selection(owner, cover, ids, n, z, record)

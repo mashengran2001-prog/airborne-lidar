@@ -1,8 +1,10 @@
 """GNSS-anchored relative strip height adjustment from measured overlap cells."""
 
 from __future__ import annotations
-from itertools import combinations
+
 from collections import defaultdict
+from itertools import combinations
+
 import numpy as np
 
 

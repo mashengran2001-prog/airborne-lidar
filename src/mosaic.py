@@ -1,16 +1,19 @@
 """航带拼接、同格重叠检查与实测栅格。"""
 
+from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass
 from itertools import combinations
-from pathlib import Path
 
-import os
 import laspy
 import numpy as np
 import rasterio
 from rasterio.transform import from_origin
 
 from adjustment import _common, correction_mm, fit
+from parallel import prefetch, threads
+from records import Counts, Records, open_las
+from winapi import available_memory
 
 
 def grid_key(x, y, offsets, cell_mm):
@@ -31,7 +34,7 @@ def rows(key):
 @dataclass
 class Strip:
     number: int
-    path: Path
+    records: Records
     key: np.ndarray
     height: np.ndarray
     intensity: np.ndarray
@@ -51,7 +54,7 @@ NOISE_RULE = dict(
 )
 
 
-def isolated_echoes(pts):
+def isolated_echoes(z, strength, time):
     """Flag weak isolated highs/lows and single low spikes relative to strong nearby echoes.
 
     Work on the complete temporary strip, not packet boundaries. Original
@@ -60,9 +63,8 @@ def isolated_echoes(pts):
     radius = NOISE_RULE["neighbor_records_each_side"]
     max_intensity = NOISE_RULE["native_intensity_max"] * 256
     limit = NOISE_RULE["min_isolation_m"] * 1000
-    candidate = pts["intensity"] <= max_intensity
+    candidate = strength <= max_intensity
     # A strong, isolated low spike can occur in single-return mode as well.
-    z = pts["Z"]
     for first in range(1, len(z) - 1, 1000000):
         end = min(first + 1000000, len(z) - 1)
         below = z[first:end].astype("i8") + int(limit)
@@ -73,14 +75,14 @@ def isolated_echoes(pts):
     span = np.arange(-radius, radius + 1)
     for start in range(0, len(candidates), 8192):
         ii = candidates[start : start + 8192]
-        nn = (ii[:, None] + span).clip(0, len(pts) - 1)
-        independent = pts["gps_time"][nn] != pts["gps_time"][ii, None]
-        independent &= pts["intensity"][nn] > max_intensity
-        dz = pts["Z"][ii, None].astype("i8") - pts["Z"][nn]
+        nn = (ii[:, None] + span).clip(0, len(z) - 1)
+        independent = time[nn] != time[ii, None]
+        independent &= strength[nn] > max_intensity
+        dz = z[ii, None].astype("i8") - z[nn]
         # Only mark a return if even the closest independent height lies
         # more than the stated distance away, on the same side.
         low = np.all((dz < -limit) | ~independent, axis=1)
-        high = (pts["intensity"][ii] <= max_intensity) & np.all((dz > limit) | ~independent, axis=1)
+        high = (strength[ii] <= max_intensity) & np.all((dz > limit) | ~independent, axis=1)
         keep = (low | high) & independent.any(axis=1)
         indices.append(ii[keep])
         codes.append(np.where(low[keep], 7, 18).astype("u1"))
@@ -89,40 +91,83 @@ def isolated_echoes(pts):
     return np.concatenate(indices), np.concatenate(codes)
 
 
-def summarize(path, strip, cell_mm, classified=False):
-    with laspy.open(path) as reader:
-        hdr = reader.header
-    pts = np.memmap(
-        path, dtype=hdr.point_format.dtype(), mode="r", offset=hdr.offset_to_point_data, shape=(hdr.point_count,)
-    )
-    keys = grid_key(pts["X"], pts["Y"], hdr.offsets, cell_mm)
-    idx = np.lexsort((pts["Z"], keys))
-    if classified:
+FLAGGED = np.uint64(2**64 - 1)
+LOW32 = np.uint64(0xFFFFFFFF)
+
+
+def _by_cell(packed, valid):
+    """Sort (cell << 32 | value) in place, drop flagged records and return cell starts and counts."""
+    packed.sort()
+    packed = packed[:valid]
+    changes = [np.zeros(1, "i8")]
+    for a in range(1, valid, 1 << 22):
+        b = min(valid, a + (1 << 22))
+        changes.append(np.flatnonzero((packed[a:b] ^ packed[a - 1 : b - 1]) > LOW32) + a)
+    starts = np.concatenate(changes)
+    return packed, starts, np.diff(np.r_[starts, valid])
+
+
+def summarize(data, records, strip, offsets, cell_mm):
+    """Median height, mean reflectivity and scan angle for every measured cell of one strip.
+
+    `offsets` is the storage origin of the integer columns. Cell number and value share one 64-bit
+    integer, so a plain integer sort replaces an indirect two-key sort. All sums stay exact.
+    The columns are released on the way to keep memory low.
+    """
+    c = data
+    x, y, z, strength, angle = c.x, c.y, c.z, c.strength, c.angle
+    n = len(z)
+    if not n:
+        raise ValueError(f"航带 {strip} 无可用的格网回波")
+    if c.label is not None:
         # Reuse the measured, checked classifications when assembling processed strips.
-        noise_idx = np.flatnonzero(pts["classification"] != 1)
-        noise_class = pts["classification"][noise_idx]
+        noise_idx = np.flatnonzero(c.label != 1)
+        noise_class = c.label[noise_idx]
         if not np.all((noise_class == 7) | (noise_class == 18)):
             raise ValueError("航带含未支持的回波类别")
     else:
-        noise_idx, noise_class = isolated_echoes(pts)
-    if len(noise_idx):
-        include = np.ones(len(pts), dtype=bool)
-        include[noise_idx] = False
-        idx = idx[include[idx]]
-        del include
-    if not len(idx):
+        noise_idx, noise_class = isolated_echoes(z, strength, c.time)
+    c.x = c.y = c.z = c.strength = c.angle = c.time = c.label = None
+    valid = n - len(noise_idx)
+    if not valid:
         raise ValueError(f"航带 {strip} 无可用的格网回波")
-    sorted_keys = keys[idx]
-    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
-    counts = np.diff(np.r_[starts, len(idx)])
-    unique = sorted_keys[starts]
-    del keys, sorted_keys
-    lo = pts["Z"][idx[starts + (counts - 1) // 2]].astype("f8")
-    hi = pts["Z"][idx[starts + counts // 2]]
-    height = (lo + hi) * 0.0005 + hdr.offsets[2]
-    intensity = np.add.reduceat(pts["intensity"][idx], starts, dtype=np.uint64) / 256.0
-    angle = np.add.reduceat(np.abs(pts["scan_angle"][idx]), starts, dtype=np.int64) / counts * 0.006
-    return Strip(strip, path, unique, height, intensity, counts, angle, noise_idx, noise_class)
+    east, north = round(offsets[0] * 1000), round(offsets[1] * 1000)
+    first_col, last_col = [(int(v) + east) // cell_mm for v in (x.min(), x.max())]
+    first_row, last_row = [(int(v) + north) // cell_mm for v in (y.min(), y.max())]
+    width = last_col - first_col + 1
+    if width * (last_row - first_row + 1) >= 2**32 - 1:
+        raise ValueError(f"航带 {strip} 范围过大，请增大格网边长或分段处理")
+    cell = np.empty(n, "u4")
+    for a in range(0, n, 1 << 20):
+        k = slice(a, a + (1 << 20))
+        row = (y[k].astype("i8") + north) // cell_mm - first_row
+        cell[k] = row * width + ((x[k].astype("i8") + east) // cell_mm - first_col)
+    del x, y
+
+    base = int(z.min())
+    packed = cell.astype("u8")
+    packed <<= np.uint64(32)
+    packed |= (z.astype("i8") - base).astype("u8")
+    packed[noise_idx] = FLAGGED
+    del z
+    packed, starts, counts = _by_cell(packed, valid)
+    unique = (packed[starts] >> np.uint64(32)).astype("i8")
+    lo = ((packed[starts + (counts - 1) // 2] & LOW32).astype("i8") + base).astype("f8")
+    hi = (packed[starts + counts // 2] & LOW32).astype("i8") + base
+    height = (lo + hi) * 0.0005 + offsets[2]
+
+    packed = cell.astype("u8")
+    packed <<= np.uint64(32)
+    packed |= strength.astype("u8") << np.uint64(16) | angle
+    packed[noise_idx] = FLAGGED
+    del cell, strength, angle
+    packed, starts, counts = _by_cell(packed, valid)
+    low = packed.astype("u4")
+    del packed
+    intensity = np.add.reduceat(low >> np.uint32(16), starts, dtype=np.uint64) / 256.0
+    mean_angle = np.add.reduceat(low & np.uint32(0xFFFF), starts, dtype=np.int64) / counts * 0.006
+    key = ((unique // width + first_row) << 32) | ((unique % width + first_col) & 0xFFFFFFFF)
+    return Strip(strip, records, key, height, intensity, counts, mean_angle, noise_idx, noise_class)
 
 
 def overlaps(strips):
@@ -178,15 +223,9 @@ class Grid:
         height = self.top - min(int(rows(s.key).min()) for s in strips) + 1
         # Check the actual requested grid before allocating the dense arrays locally.
         # Grids, display buffers and temporary numerical arrays share the same RAM.
-        if os.name == "nt":
-            import ctypes
-
-            buffer = (ctypes.c_uint64 * 8)()
-            buffer[0] = ctypes.sizeof(buffer)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(buffer)):
-                available = int(buffer[2])
-                if 48 * height * width > available:
-                    raise ValueError(f"{width} × {height} 格网超出当前可用内存，请增大格网边长")
+        needed, free = 48 * height * width, available_memory()
+        if free is not None and needed > free:
+            raise MemoryError(f"{width} × {height} 格网约需 {needed / 1e9:.1f} GB 内存，当前可用 {free / 1e9:.1f} GB")
         self.shape = height, width
         self.x0 = self.left * self.cell
         self.y1 = (self.top + 1) * self.cell
@@ -214,6 +253,16 @@ class Grid:
         self.height[~self.valid] = np.nan
         self.intensity[~self.valid] = np.nan
 
+    def with_heights(self, strips):
+        """The same cells after a height adjustment. Only the height layer is computed again."""
+        other = copy(self)
+        other.height = np.zeros(self.shape, "f4")
+        for strip in strips:
+            other.height[self.ij(strip.key)] += strip.height.astype("f4")
+        np.divide(other.height, self.coverage, where=self.valid, out=other.height)
+        other.height[~self.valid] = np.nan
+        return other
+
     def ij(self, keys):
         return self.top - rows(keys), columns(keys) - self.left
 
@@ -240,6 +289,7 @@ class Grid:
                 transform=self.transform,
                 tiled=True,
                 compress="deflate",
+                num_threads=threads(),
                 predictor=3 if data.dtype.kind == "f" else 2,
                 BIGTIFF="IF_SAFER",
             ) as dst:
@@ -256,66 +306,64 @@ class Grid:
         )
 
 
-def merge(strips, grid, path, header, progress):
-    samples = []
-    marked = 0
+def merge(strips, grid, outputs, header, progress):
+    """Write the joined point cloud in strip order.
+
+    `outputs` lists (path, adjusted) pairs. The original and the adjusted cloud differ only in the
+    height of valid returns, so both are written while the strips are read once. Returns the sampled
+    preview points of each output and the record counts for the later read-back.
+    """
     target = 180000
     stride = max(1, int(grid.count.sum()) // target)
-    with laspy.open(path, mode="w", header=header) as dst:
+    samples = [[] for _ in outputs]
+    counts = Counts()
+    total = sum(s.records.count for s in strips)
+    done = 0
+    with ExitStack() as stack:
+        writers = [stack.enter_context(laspy.open(path, mode="w", header=header)) for path, _ in outputs]
         for strip in strips:
-            mode = "按实测格网实施相对高程平差" if strip.adjustment else "保留解算高程"
+            if any(adjusted for _, adjusted in outputs) and strip.adjustment:
+                mode = "按实测格网实施相对高程平差" if len(outputs) == 1 else "保留解算高程，另存相对高程平差"
+            else:
+                mode = "保留解算高程"
             progress(f"写入航带 {strip.number:04d}，{mode}")
             offset = 0
-            with laspy.open(strip.path) as reader:
-                for rec in reader.chunk_iterator(750000):
-                    a, b = np.searchsorted(strip.noise_idx, [offset, offset + len(rec)])
-                    if a < b:
-                        rec.classification[strip.noise_idx[a:b] - offset] = strip.noise_class[a:b]
-                        include = rec.classification == 1
-                        ids = grid_key(rec.X[include], rec.Y[include], header.offsets, grid.cell_mm)
-                        other = np.zeros(len(rec), dtype="u1")
-                        other[include] = grid.owner[grid.ij(ids)] != strip.number
-                    else:
-                        ids = grid_key(rec.X, rec.Y, header.offsets, grid.cell_mm)
-                        other = (grid.owner[grid.ij(ids)] != strip.number).astype("u1")
-                    rec.overlap = other
-                    marked += int(other.sum())
-                    if strip.adjustment is not None:
-                        delta = correction_mm(ids, grid.cell_mm, strip.adjustment)
-                        if a < b:
-                            rec.array["Z"][include] += delta
-                        else:
-                            rec.array["Z"] += delta
-                    dst.write_points(rec)
-                    sample = rec[(-offset) % stride :: stride]
-                    sample = sample[sample.classification == 1]
-                    samples.append(
-                        np.column_stack(
-                            [sample.x, sample.y, sample.z, sample.intensity / 256.0, sample.point_source_id]
-                        )
-                    )
-                    offset += len(rec)
-    return np.vstack(samples), marked
+            for a in prefetch(strip.records.chunks()):
+                n = len(a)
+                i, j = np.searchsorted(strip.noise_idx, [offset, offset + n])
+                valid = slice(None)
+                if i < j:
+                    a["classification"][strip.noise_idx[i:j] - offset] = strip.noise_class[i:j]
+                    valid = a["classification"] == 1
+                ids = grid_key(a["X"][valid], a["Y"][valid], header.offsets, grid.cell_mm)
+                other = np.zeros(n, dtype="u1")
+                other[valid] = grid.owner[grid.ij(ids)] != strip.number
+                a["classification_flags"] = a["classification_flags"] & 0xF7 | other << 3
+                counts.add(a)
+                pick = slice((-offset) % stride, None, stride)
+                for k, (_, adjusted) in enumerate(outputs):
+                    if adjusted and strip.adjustment is not None:
+                        a["Z"][valid] += correction_mm(ids, grid.cell_mm, strip.adjustment)
+                    writers[k].write_points(laspy.PackedPointRecord(a, header.point_format))
+                    s = laspy.ScaleAwarePointRecord(a[pick], header.point_format, header.scales, header.offsets)
+                    s = s[s.classification == 1]
+                    samples[k].append(np.column_stack([s.x, s.y, s.z, s.intensity / 256.0, s.point_source_id]))
+                offset += n
+                done += n
+                progress.tick(done / total)
+    return [np.vstack(s) for s in samples], counts
 
 
-def verify_output(folder, strips, grid, epsg):
-    """Read back every record and the observed-cell counts before publishing results."""
-    ids = np.zeros(65536, dtype="i8")
-    overlap_count = 0
-    classes = np.zeros(256, dtype="i8")
-    with laspy.open(folder / "mosaic.las") as reader:
-        h = reader.header
-        if h.parse_crs().to_epsg() != epsg or h.point_format.id != 6:
-            raise RuntimeError("LAS 投影或点格式与任务不符")
-        expected_bytes = h.offset_to_point_data + h.point_count * h.point_format.size
-        if (folder / "mosaic.las").stat().st_size != expected_bytes:
-            raise RuntimeError("LAS 长度与文件头不符")
-        for rec in reader.chunk_iterator(1000000):
-            ids += np.bincount(rec.point_source_id, minlength=65536)
-            overlap_count += int(np.count_nonzero(rec.overlap))
-            classes += np.bincount(rec.classification, minlength=256)
-        n = int(h.point_count)
-        limits = [*h.mins.tolist(), *h.maxs.tolist()]
+def verify_output(folder, strips, grid, epsg, counts):
+    """Check file structure, record counts and rasters before publishing results.
+
+    `counts` holds what was written. For an original cloud it is compared with `count_records`. For an
+    adjusted or joined cloud the point-by-point check in verify_joint compares it in the same reading.
+    """
+    h = open_las(folder / "mosaic.las", epsg)
+    n = int(h.point_count)
+    limits = [*h.mins.tolist(), *h.maxs.tolist()]
+    ids, classes = counts.strips, counts.classes
     for strip in strips:
         if ids[strip.number] != strip.count.sum() + len(strip.noise_idx):
             raise RuntimeError(f"航带 {strip.number} 写出点数不一致")
@@ -341,7 +389,7 @@ def verify_output(folder, strips, grid, epsg):
     return {
         "points": n,
         "bounds_xyz": limits,
-        "overlap_flags": overlap_count,
+        "overlap_flags": counts.overlap,
         "suspected_low": int(classes[7]),
         "suspected_high": int(classes[18]),
         "gridded_points": int(classes[1]),

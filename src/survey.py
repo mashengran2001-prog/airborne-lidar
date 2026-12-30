@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from runtime_portable import PROFILE
+
 GPS_EPOCH = date(1980, 1, 6)
 WEEK = 604800
 UTC_OFFSET = 18  # GPS - UTC，适用于本机 2017 年以来至 2026 年的航测
@@ -160,7 +162,28 @@ def lvx_time(packet):
     return week, sow + microsec * 1e-6
 
 
+def cut_off(path, window=2 * 1024 * 1024):
+    """True if the last frame says that the file should be longer, as after an interrupted copy.
+
+    Every frame starts with its own file position and its end, so its header can be found in the tail.
+    """
+    size = path.stat().st_size
+    begin = max(LVX_HEADER, size - window)
+    with path.open("rb") as f:
+        f.seek(begin)
+        tail = f.read()
+    found = []
+    for shift in range(8):
+        values = np.frombuffer(tail, "<u8", (len(tail) - shift) // 8, shift)
+        found.extend(shift + 8 * np.flatnonzero(values == begin + shift + 8 * np.arange(len(values), dtype="u8")))
+    if not found or max(found) + 16 > len(tail):
+        return False
+    return struct.unpack_from("<Q", tail, max(found) + 8)[0] > size
+
+
 def lvx_info(path):
+    if path.stat().st_size < LVX_HEADER + 24 + LVX_PACKET or cut_off(path):
+        raise ValueError(f"{path.name} 不完整，可能是复制中断，请从设备重新复制这个文件")
     with path.open("rb") as f:
         h = f.read(LVX_HEADER)
         if (
@@ -171,14 +194,14 @@ def lvx_info(path):
             or h[61] != 0
             or h[62] != 7
         ):
-            raise ValueError(f"{path.name} 的 LVX 设备或版本不匹配")
+            raise ValueError(f"{path.name} 不是 Livox Avia 的 LVX 1.1 文件")
         serial = h[29:45].split(b"\0", 1)[0].decode("ascii")
         f.seek(24, 1)
         week, start = lvx_time(f.read(19))
         f.seek(-LVX_PACKET, 2)
         last_week, end = lvx_time(f.read(19))
     if last_week != week or end < start:
-        raise ValueError(f"{path.name} 跨周或时间倒跳")
+        raise ValueError(f"{path.name} 的时间跨 GPS 周或倒退，无法连续解算")
     return week, start, end + 29 * PULSE_SECONDS, serial
 
 
@@ -235,8 +258,6 @@ def unique_pos(candidates, nearby):
 
 # A local installation can provide independently verified flight heights.
 # The public application carries no preselected flights.
-from runtime_portable import PROFILE
-
 CONFIRMED_80 = frozenset(PROFILE.get('confirmed', []))
 EXCLUDED_FLIGHTS = frozenset(PROFILE.get('excluded', []))
 ALTITUDE = re.compile(r'(?<![\d.])([1-9]\d{1,2})(?:\.0+)?\s*(?:米|[mM](?![a-zA-Z0-9]))')
@@ -267,17 +288,20 @@ def result_is_80(meta):
     return accepts_80(meta.get('flight', ''), (a['path'] for a in meta.get('inputs', [])))
 
 
-def discover(root, selected=None, skipped=None):
-    omitted = [] if skipped is None else skipped
+def discover(files, skipped):
+    """Group strips into flights and match each with its IMU and navigation files.
+
+    `files` maps suffixes to paths, as returned by `list_files`. Flights at another height go to `skipped`.
+    Returns the complete flights and a list of problems.
+    """
 
     def omit(name):
-        omitted.append(dict(flight=name, reason="仅处理 80 米激光雷达。该架次未确认是 80 米任务。"))
+        skipped.append(dict(flight=name, reason="仅处理 80 米激光雷达。该架次未确认是 80 米任务。"))
 
-    files = list_files(root)
     groups = defaultdict(list)
     for path in sorted(files[".lvx"]):
         m = LASER_NAME.fullmatch(path.name)
-        if m and (not selected or m["flight"] == selected):
+        if m:
             groups[m["flight"]].append((int(m["strip"]), int(m["part"] or 1), path))
     if not groups:
         raise ValueError("未找到匹配的原始 D-LiDAR2000 航带，请选包含 LVX、IMR 和 POS 的共同目录")
@@ -285,20 +309,19 @@ def discover(root, selected=None, skipped=None):
         if name in EXCLUDED_FLIGHTS:
             omit(name)
             del groups[name]
-    sensors = {}
-    issues = []
+    sensors, unusable = {}, {}
     if not groups:
-        return {}, ([k["flight"] + " " + k["reason"] for k in omitted] if skipped is None else [])
+        return {}, []
     for path in files[".fmnav"]:
-        companion = path.with_suffix(".fmcompb")
-        if not companion.is_file():
-            issues.append(f"{path.name} 缺同名 fmcompb")
+        if not path.with_suffix(".fmcompb").is_file():
+            unusable[path] = f"{path.name} 缺少同名的 .fmcompb 观测文件"
             continue
         try:
             pos = read_positions(path)
             sensors[path] = (pos.week, pos.time)
         except (ValueError, OSError, struct.error) as exc:
-            issues.append(str(exc))
+            unusable[path] = str(exc)
+    issues = []
     result = {}
     for name, group in sorted(groups.items()):
         try:
@@ -306,19 +329,22 @@ def discover(root, selected=None, skipped=None):
             previous, serial, week, first = None, None, None, None
             for strip, part, path in sorted(group):
                 if part != len(strips[strip]) + 1:
-                    raise ValueError(f"第 {strip} 条航带有重份或缺少分段，请缩小输入目录")
+                    raise ValueError(f"第 {strip} 条航带有重复文件或缺少分段。若目录中有多份备份，请只选其中一份")
                 w, start, end, sn = lvx_info(path)
                 if previous is None:
                     first, week, serial = start, w, sn
                 if week != w or serial != sn or (previous is not None and start <= previous):
-                    raise ValueError("航带周号、传感器或采集顺序不一致")
+                    raise ValueError("各航带的采集时间或雷达序列号不一致，可能混入了其他架次的文件")
                 previous = end
                 strips[strip].append(path)
             if sorted(strips) != list(range(1, len(strips) + 1)):
-                raise ValueError("原始航带编号未从 0001 连续排列，等待缺少的文件")
+                missing = sorted(set(range(1, max(strips) + 1)) - set(strips))
+                raise ValueError(f"缺少第 {'、'.join(map(str, missing))} 条航带的 LVX 文件，请补齐后重新扫描")
             matches = [x for x in files[".imr"] if x.name.lower().startswith(name.lower() + "_imu_")]
-            if len(matches) != 1:
-                raise ValueError(f"找到 {len(matches)} 份同架次 IMR，需要唯一匹配")
+            if not matches:
+                raise ValueError("缺少本架次的 IMR 惯导文件")
+            if len(matches) > 1:
+                raise ValueError(f"找到 {len(matches)} 份本架次的 IMR 惯导文件，请只保留一份")
             candidates = []
             for path, (weeks, times) in sensors.items():
                 sow = times[weeks == week]
@@ -326,8 +352,12 @@ def discover(root, selected=None, skipped=None):
                     candidates.append(path)
             if len(candidates) > 1:
                 candidates = unique_pos(candidates, matches[0].parent)
-            if len(candidates) != 1:
-                raise ValueError(f"同 GPS 周覆盖扫描的 POS 组合有 {len(candidates)} 份，需要唯一匹配")
+            if not candidates:
+                own = [reason for p, reason in unusable.items() if p.name.lower().startswith(name.lower())]
+                raise ValueError(own[0] if own else "没有定位文件覆盖本架次的扫描时间，请补充 .fmnav 和同名的 .fmcompb")
+            if len(candidates) > 1:
+                names = "、".join(p.name for p in candidates[:3])
+                raise ValueError(f"有 {len(candidates)} 份不同的定位文件覆盖本架次（{names}），请在定位数据中指定一份")
             path = candidates[0]
             if not accepts_80(name, [path, matches[0], *(q for values in strips.values() for q in values)]):
                 omit(name)
@@ -346,9 +376,11 @@ def discover(root, selected=None, skipped=None):
             )
         except (ValueError, OSError, struct.error) as exc:
             issues.append(f"{name} {exc}")
-    if skipped is None:
-        issues.extend(k["flight"] + " " + k["reason"] for k in omitted)
-    return result, issues
+    # A navigation file that belongs to a listed flight is already part of its reason.
+    general = [
+        reason for p, reason in unusable.items() if not any(p.name.lower().startswith(n.lower()) for n in groups)
+    ]
+    return result, general + issues
 
 
 def select_positions(flight, imu):
@@ -356,7 +388,7 @@ def select_positions(flight, imu):
     valid = (pos.week == flight.week) & (pos.quality == 50) & (pos.sd > 0).all(axis=1)
     valid &= (pos.time >= imu.time[0]) & (pos.time <= imu.time[-1])
     if not valid.any():
-        raise ValueError("重叠时段无 RTK 固定解，无法建立本次航测绝对坐标")
+        raise ValueError("扫描时段没有 RTK 固定解，无法确定绝对坐标")
     fixed = pos.selection(valid)
     split = np.flatnonzero(np.diff(fixed.time) > 1.0) + 1
     # 不对长失锁区间进行位置外推。选完整覆盖航测的那一段。
@@ -365,8 +397,8 @@ def select_positions(flight, imu):
             fixed = fixed.selection(indices)
             break
     else:
-        raise ValueError("连续 RTK 固定解未覆盖全部航带，需补充同期基站或分架次处理")
+        raise ValueError("RTK 固定解有中断，没有连续覆盖全部航带")
     span = (imu.time >= fixed.time[0]) & (imu.time <= fixed.time[-1])
     if np.max(np.diff(imu.time[span])) > 1.5 / imu.rate:
-        raise ValueError("有效时段内 IMU 有丢帧，需按连续时段处理")
+        raise ValueError("扫描时段内 IMU 数据有丢帧，无法连续解算")
     return fixed

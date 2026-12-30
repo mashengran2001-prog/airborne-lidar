@@ -1,10 +1,10 @@
 """Ground support and terrain products for open grassland. Input and output heights in mm over the LAS offset."""
 
-from pathlib import Path
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.spatial import Delaunay, QhullError
-from field_sources import Surface, clock, load, save_json
+
+from field_sources import Surface, clock
 
 MISSING = -2147483647
 PP = np.ones((3, 3), bool)
@@ -89,10 +89,6 @@ def tin(grid, holes, max_span):
     return int(len(j))
 
 
-def load_packed(work):
-    return [np.load(work / (x + '.npy'), mmap_mode='r') for x in ('ids', 'counts', 'z')]
-
-
 def penetrate(ids, n, z, start, s, valid, seed, bare, log):
     """Where most cells are vertically layered, test the same day's low echoes against a local TIN."""
     # Work with actual first returns by height, discarding only isolated low singletons.
@@ -137,13 +133,15 @@ def penetrate(ids, n, z, start, s, valid, seed, bare, log):
     bare[too_high] = False
     seed[recover] = low[recover]
     bare[recover] = True
-    log('厚层内低点复核', int(dense.sum()), '原高点', int(too_high.sum()), '实测低回波', int(recover.sum()))
+    log(
+        f'复核连续厚层 {int(dense.sum()):,} 格，剔除偏高地面 {int(too_high.sum()):,} 格，补入实测低回波 {int(recover.sum()):,} 格'
+    )
     return recover
 
 
-def ground(plan, work, log):
+def ground(plan, selection, log):
     s = Surface(plan)
-    ids, n, z = load_packed(work)
+    ids, n, z = selection.ids, selection.counts, selection.z
     start = np.cumsum(n, dtype='i8') - n
 
     def cells(a, default=0, dtype='i4'):
@@ -154,9 +152,9 @@ def ground(plan, work, log):
     valid = cells(True, False, '?')
     q = z[start + np.rint((n - 1) * 0.1).astype('i4')]
     seed = cells(q)
-    log('计算实测低位回波与渐进开运算', len(q))
+    log(f'用渐进开运算从低位回波提取地面，{len(q):,} 格')
     bare, steps = ground_seeds(seed, valid)
-    changed = penetrate(ids, n, z, start, s, valid, seed, bare, log)
+    penetrate(ids, n, z, start, s, valid, seed, bare, log)
     q = seed.ravel()[ids]
     smooth = ndi.median_filter(seed, size=3)
     # Correct for part of the within-cell elevation spread on sloping ground.
@@ -185,7 +183,7 @@ def ground(plan, work, log):
     mid = start + below + (keep - 1) // 2
     med = (z[mid].astype('i8') + z[mid + (keep % 2 == 0)] + 1) // 2
     dem = cells(np.where(seed_mask, med, MISSING), MISSING)
-    log('用地面类中位高程建模，缺口三角插值', int(bare.sum()), '格实测', int(count.sum()), '点')
+    log(f'地面取中位高程，缺口三角插值，实测 {int(bare.sum()):,} 格，地面点 {int(count.sum()):,} 个')
     small_gap = (~valid) & ndi.binary_closing(valid, PP)
     holes = (valid & ~bare) | small_gap
     filled = tin(dem, holes, 30)
@@ -230,14 +228,16 @@ def ground(plan, work, log):
         z_min_m=round(1000 + float(dem[ground_ok].min()) * 0.001, 3),
         z_max_m=round(1000 + float(dem[ground_ok].max()) * 0.001, 3),
     )
-    log('地面格网完成', data)
+    log(
+        f"地面格网完成，{data['measured_cells']:,} 格实测，{filled:,} 格插值，高程 {data['z_min_m']:.2f} 至 {data['z_max_m']:.2f} 米"
+    )
     return grids, data
 
 
-def decide_objects(plan, work, grids, log):
+def decide_objects(plan, selection, grids, log):
     """Locate contiguous raised planes before applying the course height bands."""
     s = Surface(plan)
-    ids, n, z = load_packed(work)
+    ids, n, z = selection.ids, selection.counts, selection.z
     dem = grids['dem']
     top = grids['dsm']
     cap = grids['ceiling']
@@ -282,8 +282,10 @@ def decide_objects(plan, work, grids, log):
         density = float(len(r) / mask.sum())
         median = float(np.median(h))
         plane = span[1] >= 0.5 and median >= 0.8 and density >= 0.45 and residual <= 0.18
-        if plane and min(mask.shape) * 0.5 > 30.0:
-            # Verify the actual elevated returns, not only the per-cell upper envelope.
+        echo_error = None
+        if plane:
+            # Verify the actual elevated returns, not only the per-cell upper envelope. The envelope of a
+            # dense shrub can be as smooth as a roof, but its returns are spread over the crown's depth.
             yy = r + slc[0].start
             xx = c + slc[1].start
             ci = np.searchsorted(ids, yy * s.half[1] + xx)
@@ -310,20 +312,24 @@ def decide_objects(plan, work, grids, log):
                 cells=len(r),
                 median_h_m=round(median, 3),
                 plane_abs_m=round(residual, 3),
+                echo_abs_m=None if echo_error is None else round(echo_error, 3),
                 fill=round(density, 3),
             )
         )
     tag = structure[regions].astype('u1')
     tag[uncertain[regions]] = 2
     grids['objects'] = tag
-    log('按高度、连续性和面形识别设施候选', int(structure.sum()), '片')
+    log(f'按高度、连续性和面形识别出 {int(structure.sum())} 片设施候选')
     return rows
 
 
 def classify(grids, idx, z):
     """Classify selected primary echoes. All unobserved terrain remains unknown."""
     # idx and z refer only to the declared primary echoes of this date.
-    pick = lambda name: grids[name].ravel()[idx]
+
+    def pick(name):
+        return grids[name].ravel()[idx]
+
     d = pick('dem')
     known = d != MISSING
     h = np.zeros(len(z), 'i4')

@@ -2,29 +2,39 @@
 
 from __future__ import annotations
 
-import argparse
 import csv
-from datetime import datetime
-from itertools import combinations
 import json
-from pathlib import Path
+import shutil
 import time
 import uuid
+from datetime import datetime
 
 import laspy
 import numpy as np
-from pyproj import CRS
 import rasterio
+from pyproj import CRS
 from rasterio.windows import from_bounds
 
 from adjustment import correction_mm
-from registration import fit_profile, profile_mm, extension_area
-from catalog import latest, write_catalog
-from lidar import HOME_DIR, save_json, stamp
 from mosaic import Grid, merge, overlaps, summarize, verify_output
+from parallel import Gate, ordered, threads, workers
+from progress import CONSOLE
+from records import Columns, Header, Records
+from registration import MODEL, fit_profile, profile_mm
 from report import make_report
+from store import save_report, stamp
+from verify_joint import verify
 
-BUNDLES = HOME_DIR / "bundles"
+OUTPUTS = (
+    "mosaic.las",
+    "height.tif",
+    "coverage.tif",
+    "density.tif",
+    "intensity.tif",
+    "height_difference.tif",
+    "strip_sources.csv",
+    "report.html",
+)
 
 
 def difference(first, second):
@@ -74,7 +84,7 @@ def sites_compatible(a, b):
 
 def common_header(base, epsg):
     with laspy.open(base / "mosaic.las") as src:
-        header = laspy.LasHeader(point_format=6, version="1.4")
+        header = Header(point_format=6, version="1.4")
         header.scales = src.header.scales.copy()
         header.offsets = src.header.offsets.copy()
         header.system_identifier = "D-LiDAR2000"
@@ -83,65 +93,65 @@ def common_header(base, epsg):
         return header
 
 
-def extract_strips(job, target, header, offset, log):
-    """Shift integer storage origins exactly. Physical XYZ and times stay unchanged."""
+def joined_strips(job, header, first_number, progress):
+    """Cell statistics of all strips of one flight, numbered and stored relative to the joined cloud.
+
+    The points stay in the flight's checked mosaic. Only the integer storage origin and the strip
+    number change when they are written, so physical coordinates and times are preserved exactly.
+    """
     folder, data = job
-    with laspy.open(folder / "mosaic.las") as src:
+    source = folder / "mosaic.las"
+    with laspy.open(source) as src:
         h = src.header
-        if (
-            h.point_format.id != 6
-            or not np.array_equal(h.scales, header.scales)
-            or h.global_encoding.gps_time_type != header.global_encoding.gps_time_type
-            or h.parse_crs() != header.parse_crs()
-        ):
-            raise ValueError("待联合的 LAS 时标、刻度、点格式或投影不一致")
-        delta = (h.offsets - header.offsets) / header.scales
-        if not np.allclose(delta, np.rint(delta), rtol=0, atol=1e-5):
-            raise ValueError("两架次 LAS 存储原点不能按整毫米转换")
-        delta = np.rint(delta).astype("i8")
-        if np.max(np.abs((np.stack([h.mins, h.maxs]) - header.offsets) / header.scales)) > 2147483647:
-            raise ValueError("联合坐标超出当前 LAS 整数范围")
-        for line in data["strips"]:
-            offset += 1
-            path = target / f"line_{offset:04d}.las"
-            log(f"联合航带 {offset:02d} 来自 {data['flight']} 原航带 {line['strip']:02d}")
-            remaining = line["points"]
-            with laspy.open(path, mode="w", header=header) as out:
-                while remaining:
-                    rec = src.read_points(min(750000, remaining))
-                    if not len(rec) or np.any(rec.point_source_id != line["strip"]):
-                        raise ValueError("源点云航带顺序或长度与处理记录不符")
-                    for dim, change in zip(("X", "Y", "Z"), delta):
-                        if change:
-                            rec.array[dim][:] = rec.array[dim].astype("i8") + change
-                    new = laspy.ScaleAwarePointRecord(rec.array, header.point_format, header.scales, header.offsets)
-                    new.point_source_id[:] = offset
-                    out.write_points(new)
-                    remaining -= len(new)
-            strip = summarize(path, offset, data["settings"]["cell_mm"], classified=True)
-            if len(strip.noise_idx) != line["suspected_low"] + line["suspected_high"]:
-                raise RuntimeError("相同原始回波的噪点标志不一致")
-            entry = dict(line, flight=data["flight"], original_strip=line["strip"], strip=offset)
-            yield strip, entry
-        if len(src.read_points(1)):
-            raise ValueError("未覆盖全部源点云")
+    if (
+        h.point_format.id != 6
+        or not np.array_equal(h.scales, header.scales)
+        or h.global_encoding.gps_time_type != header.global_encoding.gps_time_type
+        or h.parse_crs() != header.parse_crs()
+    ):
+        raise ValueError("待联合的 LAS 时标、刻度、点格式或投影不一致")
+    delta = (h.offsets - header.offsets) / header.scales
+    if not np.allclose(delta, np.rint(delta), rtol=0, atol=1e-5):
+        raise ValueError("两架次 LAS 存储原点不能按整毫米转换")
+    shift = tuple(int(v) for v in np.rint(delta))
+    if np.max(np.abs((np.stack([h.mins, h.maxs]) - header.offsets) / header.scales)) > 2147483647:
+        raise ValueError("联合坐标超出当前 LAS 整数范围")
+    if sum(line["points"] for line in data["strips"]) != h.point_count:
+        raise ValueError("源点云长度与处理记录不符")
+    records, start = [], 0
+    for k, line in enumerate(data["strips"]):
+        records.append(Records(source, start, line["points"], shift, line["strip"], first_number + k))
+        start += line["points"]
+    gate = Gate(start)
+
+    def one(r):
+        strip = summarize(Columns.read(r), r, r.number, header.offsets, data["settings"]["cell_mm"])
+        gate.add(r.count)
+        return strip
+
+    progress(f"统计 {data['flight']} 的 {len(records)} 条航带")
+    count = workers(max(r.count for r in records) * 45)
+    strips = list(ordered(one, records, min(count, len(records)), gate, progress.tick))
+    entries = []
+    for strip, line in zip(strips, data["strips"]):
+        if len(strip.noise_idx) != line["suspected_low"] + line["suspected_high"]:
+            raise RuntimeError("相同原始回波的噪点标志不一致")
+        entries.append(dict(line, flight=data["flight"], original_strip=line["strip"], strip=strip.number))
+    return strips, entries
 
 
-def find_existing(jobs):
+def find_existing(jobs, bundles):
+    """A finished, checked join of exactly these two results in `bundles`, or None."""
     ids = [job[0].name for job in jobs]
-    for folder in sorted(BUNDLES.glob("*"), reverse=True):
+    for folder in sorted(bundles.glob("*"), reverse=True):
         try:
             if json.loads((folder / "status.json").read_text(encoding="utf8"))["state"] != "completed":
                 continue
             m = json.loads((folder / "summary.json").read_text(encoding="utf8"))
             if m.get("leveling") != jobs[0][1]["leveling"] or [leg["directory"] for leg in m["legs"]] != ids:
                 continue
-            profile = m.get("cross_profile") or {}
-            if (
-                profile.get("applied")
-                and "along_validation" not in profile
-                and extension_area(jobs[0][1], jobs[1][1], m["cross"]["area_m2"])
-            ):
+            if m["leveling"] and (m.get("cross_profile") or {}).get("model") != MODEL:
+                # Joined by an earlier version, which left a step at the edge of the common area.
                 continue
             check = json.loads((folder / "point_check.json").read_text(encoding="utf8"))
             if (
@@ -155,39 +165,39 @@ def find_existing(jobs):
     return None
 
 
-def combine(jobs, log=print):
+def combine(jobs, bundles, log=CONSOLE):
+    """Join two flights of one day with common measured cells. Returns the folder, or None without overlap."""
     a, b = jobs[0][1], jobs[1][1]
     if not sites_compatible(a, b):
         return None
-    old = find_existing(jobs)
+    old = find_existing(jobs, bundles)
     if old:
         return old
     diff = difference(jobs[0][0], jobs[1][0])
     if diff is None:
         return None
     begin = time.monotonic()
-    now = datetime.now()
+    moment = datetime.now()
     title = a["flight"][:8] + "_" + a["flight"][-5:] + "_" + b["flight"][-5:]
     adjusted = a["leveling"]
     if adjusted:
         title += "_relative"
-    dest = BUNDLES / (title + "_" + now.strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6])
+    dest = bundles / (title + "_" + moment.strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6])
     dest.mkdir(parents=True)
-    log(f"同日独立架次存在共同实测格网，联合成果写入 {dest}")
 
-    def progress(step, state="running"):
-        log(step)
-        save_json(dest / "status.json", dict(state=state, step=step, elapsed_s=round(time.monotonic() - begin, 2)))
+    def mark(state, step):
+        save_report(dest / "status.json", dict(state=state, step=step, elapsed_s=round(time.monotonic() - begin, 2)))
 
     try:
-        progress("核对两架次的共同实测高程格网")
+        mark("running", "联合拼接")
+        log(f"{a['flight'][-5:]} 与 {b['flight'][-5:]} 有共同实测格网，拼接" + ("平差版" if adjusted else "解算原值"))
         sources = [folder / n for folder, m in jobs for n in ("mosaic.las", "height.tif", "summary.json")]
         before = stamp(sources)
         dz, geo, cross = diff
         profile = None
         cross_before = dict(cross)
         if adjusted:
-            progress("按 50 米分区留出检验跨架次高差，保留各架次内部的接缝")
+            log("按 50 米分区留出检验跨架次高差，保留各架次内部的接缝")
             profile = fit_profile(dz, geo, a, b)
             if profile["applied"]:
                 row, col = np.where(np.isfinite(dz))
@@ -200,11 +210,11 @@ def combine(jobs, log=print):
                     median_abs_m=float(np.median(abs(data))),
                     p95_abs_m=float(np.percentile(abs(data), 95)),
                 )
-                progress(
+                log(
                     f"跨架次高差绝对值中位数 {100 * cross_before['median_abs_m']:.2f} → {100 * cross['median_abs_m']:.2f} 厘米"
                 )
             else:
-                progress(profile["reason"])
+                log(profile["reason"])
         with rasterio.open(
             dest / "height_difference.tif",
             "w",
@@ -218,6 +228,7 @@ def combine(jobs, log=print):
             nodata=np.nan,
             tiled=True,
             compress="deflate",
+            num_threads=threads(),
             predictor=3,
         ) as r:
             r.write(dz, 1)
@@ -227,22 +238,20 @@ def combine(jobs, log=print):
                 raise RuntimeError("跨架次高差图回读不一致")
         del diff, dz
         header = common_header(jobs[0][0], a["epsg"])
-        scratch = dest / "working"
-        scratch.mkdir()
         strips, lines, legs = [], [], []
         models = {}
-        for job in jobs:
+        for k, job in enumerate(jobs):
             folder, section = job
             first = len(strips) + 1
-            for strip, entry in extract_strips(job, scratch, header, len(strips), progress):
-                if profile and profile["applied"] and section["flight"] == profile["target"]:
-                    model = dict(profile=dict(axis=profile["axis"], nodes=profile["nodes"]))
-                    if profile.get("along_nodes"):
-                        model["profile"]["along_nodes"] = profile["along_nodes"]
-                    strip.adjustment = models[strip.number] = model
-                    strip.height += correction_mm(strip.key, section["settings"]["cell_mm"], model) * 0.001
-                strips.append(strip)
-                lines.append(entry)
+            with log.span(0.05 + 0.15 * k, 0.2 + 0.15 * k):
+                found, entries = joined_strips(job, header, first, log)
+            if profile and profile["applied"] and section["flight"] == profile["target"]:
+                for strip in found:
+                    model = {k: profile[k] for k in ("axis", "offset_m", "nodes", "along_nodes") if k in profile}
+                    strip.adjustment = models[strip.number] = dict(profile=model)
+                    strip.height += correction_mm(strip.key, section["settings"]["cell_mm"], strip.adjustment) * 0.001
+            strips += found
+            lines += entries
             legs.append(
                 dict(
                     flight=section["flight"],
@@ -269,18 +278,18 @@ def combine(jobs, log=print):
                         " | ".join(x["files"]),
                     ]
                 )
-        progress("核算全部航带对的共同格网和高差")
+        log("核算全部航带对的共同格网和高差")
         pairs = overlaps(strips)
         grid = Grid(strips, a["settings"]["cell_mm"])
         geometry = grid.export(dest, CRS.from_epsg(a["epsg"]))
-        samples, flags = merge(strips, grid, dest / "mosaic.las", header, progress)
-        progress("回读联合点云与格网，核对两架次的回波总数及来源")
-        cloud = verify_output(dest, strips, grid, a["epsg"])
+        with log.span(0.4, 0.7):
+            (samples,), written = merge(strips, grid, [(dest / "mosaic.las", True)], header, log)
+        cloud = verify_output(dest, strips, grid, a["epsg"], written)
         for key in ("points", "suspected_low", "suspected_high", "gridded_points"):
             if cloud[key] != a["cloud"][key] + b["cloud"][key]:
                 raise RuntimeError("联合点云回波统计不匹配 " + key)
-        if flags != cloud["overlap_flags"] or before != stamp(sources):
-            raise RuntimeError("联合处理期间输入变化或重叠标记不一致")
+        if before != stamp(sources):
+            raise RuntimeError("联合处理期间输入发生变化")
         nav = dict(
             gps_week=a["navigation"]["gps_week"],
             imu_hz=a["navigation"]["imu_hz"],
@@ -296,7 +305,7 @@ def combine(jobs, log=print):
         meta = dict(
             flight=title,
             site=site,
-            time_local=now.isoformat(timespec="seconds"),
+            time_local=moment.isoformat(timespec="seconds"),
             output=str(dest),
             settings=a["settings"],
             inputs=before,
@@ -320,61 +329,21 @@ def combine(jobs, log=print):
                 cross_profile=profile,
                 adjustment=dict(method="same correction in each common cell of the target flight", models=models),
             )
-        progress("制作双架次联合点云预览与来源表")
         make_report(dest, meta, grid, samples)
-        outputs = (
-            "mosaic.las",
-            "height.tif",
-            "coverage.tif",
-            "density.tif",
-            "intensity.tif",
-            "height_difference.tif",
-            "strip_sources.csv",
-            "report.html",
-        )
-        meta["verified_outputs"] = {f: (dest / f).stat().st_size for f in outputs}
-        meta["seconds"] = round(time.monotonic() - begin, 2)
-        save_json(dest / "summary.json", meta)
-        progress("按原始航带顺序逐点核对坐标、时间和属性")
-        from verify_joint import verify
-
-        verify(dest)
+        meta["verified_outputs"] = {f: (dest / f).stat().st_size for f in OUTPUTS}
+        save_report(dest / "summary.json", meta)
+        log("逐点核对联合点云的坐标、时间和属性")
+        with log.span(0.75, 1):
+            found, _ = verify(dest, {folder.name: folder for folder, _ in jobs}, log.tick)
+        if found != written:
+            raise RuntimeError("LAS 回读的航带、分类或重叠标记与写出不一致")
         meta["point_check"] = "point_check.json"
         meta["verified_outputs"]["point_check.json"] = (dest / "point_check.json").stat().st_size
         meta["seconds"] = round(time.monotonic() - begin, 2)
-        save_json(dest / "summary.json", meta)
-        for s in strips:
-            s.path.unlink()
-        scratch.rmdir()
-        progress(f"联合处理完成，共 {cloud['points']:,} 点  {dest}", "completed")
-    except Exception as exc:
-        import traceback
-
-        (dest / "error.log").write_text(traceback.format_exc(), encoding="utf8")
-        progress(str(exc), "failed")
+        save_report(dest / "summary.json", meta)
+        mark("completed", "已完成")
+        log(f"联合处理完成，共 {cloud['points']:,} 点")
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
         raise
-    write_catalog()
     return dest
-
-
-def join_available(flight=None, day=None, log=print):
-    items = latest()
-    results = []
-    for first, second in combinations(sorted(items), 2):
-        if first[1] != second[1]:
-            continue
-        if flight and flight not in (first[0], second[0]):
-            continue
-        if day and first[0][:8] != day:
-            continue
-        target = combine([items[first], items[second]], log)
-        if target:
-            results.append(str(target))
-    return results
-
-
-if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description="同日同设备、同投影并有实测交集的两个架次联合拼接")
-    cli.add_argument("--day", required=True, help="YYYYMMDD")
-    args = cli.parse_args()
-    print(join_available(day=args.day))

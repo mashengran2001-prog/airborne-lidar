@@ -1,11 +1,16 @@
 """Deterministic decimation for the offline 3D display. No fitted or invented points."""
 
-from pathlib import Path
-import base64, json, math, zlib, os
-import numpy as np
+import base64
+import json
+import math
+import os
+import zlib
+
 import laspy
-from field_sources import load, save_json
+import numpy as np
+
 from runtime_portable import ZONE
+from store import read, save_report
 
 PACK = np.dtype([('xyz', '<u2', (3,)), ('class', 'u1'), ('rgb', 'u1', (3,)), ('h', '<i2')])
 
@@ -81,8 +86,8 @@ class CloudSample:
             final = folder / (name + '.js')
             temp.replace(final)
             info['samples'][name] = dict(**meta, bytes=final.stat().st_size)
-        save_json(folder / 'samples.json', info)
-        self.log('三维点云抽样通过 ' + self.path.name + ' ' + str({k: r['n'] for k, r in info['samples'].items()}))
+        save_report(folder / 'samples.json', info)
+        self.log(f"三维预览抽样 {info['samples']['all']['n']:,} 点")
         return info
 
 
@@ -90,7 +95,7 @@ def ensure_cloud(path, m, log):
     where = path / 'view' / 'cloud'
     record = where / 'samples.json'
     if record.exists():
-        summary = load(record)
+        summary = read(record)
         if (
             summary.get('version') == 1
             and summary['input_points'] == m['las']['points']

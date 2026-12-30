@@ -1,27 +1,23 @@
 """Build verified, immutable day products from completed and compatible ALS flights."""
 
-from pathlib import Path
-import uuid, traceback, json, hashlib, datetime, os
-import numpy as np
-from field_sources import (
-    HOME,
-    PRODUCTS,
-    grid_token,
-    clock,
-    load,
-    groups,
-    Surface,
-    measure,
-    file_check,
-    stamp,
-    save_json,
-)
-from field_color import ColorMap, point_scene, prepare
-from field_terrain import ground, decide_objects, MISSING
-from field_products import write_rasters, contours, checkpoints, control_file, write_table
-from field_las import write_las, readback
+import hashlib
+import json
+import os
+import shutil
+import uuid
 
-RELEASE = '2026.12.28-grassland-3'
+import numpy as np
+import rasterio
+
+from field_color import ColorMap, point_scene, prepare
+from field_las import readback, write_las
+from field_products import checkpoints, contours, control_file, write_rasters, write_table
+from field_sources import Surface, clock, file_check, grid_token, measure
+from field_terrain import MISSING, decide_objects, ground
+from store import read, save_report, stamp
+
+RELEASE = '2026.12.29-grassland-4'
+FIRST_PASS = ('summary.json', 'plan.json', 'cover.tif', 'owner.tif', 'dem.tif', 'dem_source.tif')
 
 
 def inputs(plan):
@@ -31,8 +27,8 @@ def inputs(plan):
 
 def valid(path, req=None):
     try:
-        m = load(path / 'summary.json')
-        c = load(path / 'verification.json')
+        m = read(path / 'summary.json')
+        c = read(path / 'verification.json')
         if m.get('state') != 'completed' or (req and m['request'] != req) or c.get('state') != 'passed':
             return False
         if c['files'] != m['las']['files'] or c['selected'] != m['measured']['selected']:
@@ -42,70 +38,119 @@ def valid(path, req=None):
         return False
 
 
-def produce(plan, log=print, cache=None):
-    cache = Path(cache) if cache else HOME / 'state' / 'field_cache'
-    req = inputs(plan)
+def place(plan, req, products):
+    """Folder name of a product, made from the day, its reference flight and its complete request."""
     key = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()[:12]
+    products.mkdir(parents=True, exist_ok=True)
+    return products / '_'.join((plan['date'], plan['reference'].split('_')[-1], key))
+
+
+class Stage:
+    """A hidden folder that becomes the product only when complete. Removed after a failure or a cancel."""
+
+    def __init__(self, final):
+        self.final = final if not final.exists() else final.with_name(final.name + '_' + uuid.uuid4().hex[:6])
+        self.path = final.with_name('.preparing_' + final.name + '_' + uuid.uuid4().hex[:6])
+
+    def __enter__(self):
+        self.path.mkdir()
+        return self.path
+
+    def __exit__(self, kind, error, trace):
+        if kind is None:
+            self.path.rename(self.final)
+        else:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+
+def first_pass(plan, products, log):
+    """Strip selection and ground model that the boundary refinement starts from.
+
+    Nobody uses the point clouds of this pass, so only the four grids it needs are written.
+    """
+    req = dict(inputs(plan), purpose='first-pass')
+    final = place(plan, req, products)
+    for path in sorted(products.glob(final.name + '*'), reverse=True):
+        try:
+            m = read(path / 'summary.json')
+            if m['request'] == req and all((path / k).stat().st_size == n for k, n in m['files'].items()):
+                log('复用已核对的首轮选带')
+                return path
+        except (OSError, ValueError, KeyError):
+            continue
+    log(f"{plan['date']}  选带并建立地面，{len(plan['legs'])} 架次，{plan['points']:,} 个回波")
+    stage = Stage(final)
+    with stage as out:
+        with log.span(0, 0.6):
+            selection = measure(plan, log)
+        grids, _ = ground(plan, selection, log)
+        write_rasters(plan, selection, grids, out, log, complete=False)
+        save_report(out / 'plan.json', plan)
+        file_check(plan)
+        files = {k: (out / k).stat().st_size for k in FIRST_PASS if k != 'summary.json'}
+        save_report(out / 'summary.json', dict(request=req, completed=clock(), measured=selection.record, files=files))
+    return stage.final
+
+
+def produce(plan, req, select, products, imagery, log):
+    """Terrain, classes and point clouds of one day, read back completely before the folder gets its name.
+
+    `req` identifies the inputs and methods. `select()` supplies the strip selection.
+    """
     day = plan['date']
-    ref = plan['reference'].split('_')[-1]
-    base = day + '_' + ref + '_' + key
-    PRODUCTS.mkdir(exist_ok=True)
-    for path in sorted(PRODUCTS.glob(base + '*'), reverse=True):
+    final = place(plan, req, products)
+    for path in sorted(products.glob(final.name + '*'), reverse=True):
         if valid(path, req):
-            log('复用已回读的日成果 ' + str(path))
+            log(f'{day}  复用已核验的日成果')
             return path
-    dest = PRODUCTS / base
-    if dest.exists():
-        dest = PRODUCTS / (base + '_' + uuid.uuid4().hex[:6])
-    stage = PRODUCTS / ('.preparing_' + base + '_' + uuid.uuid4().hex[:6])
-    stage.mkdir()
-
-    def say(*args):
-        log(' '.join(str(v) for v in args))
-
     started = clock()
-    state = dict(state='running', pid=os.getpid(), started=started, date=day, destination=str(dest))
-
-    def update(step):
-        state.update(step=step, updated=clock())
-        save_json(stage / 'status.json', state)
-
-    try:
-        update('coverage')
-        save_json(stage / 'plan.json', plan)
-        say(day, '按日生成点云和地形', len(plan['legs']), '架次', plan['points'], '个输入点')
-        work = cache / 'cache' / req['grid_token']
-        measured = measure(plan, work, say)
-        update('terrain')
-        grids, stats = ground(plan, work, say)
-        objs = decide_objects(plan, work, grids, say)
+    color, kind = req['color'], req['color']['kind']
+    stage = Stage(final)
+    with stage as out:
+        save_report(out / 'plan.json', plan)
+        with log.span(0, 0.25):
+            selection = select()
+        grids, stats = ground(plan, selection, log)
+        log.tick(0.33)
+        objs = decide_objects(plan, selection, grids, log)
+        selection.z = None
         write_table(
-            stage / 'object_candidates.csv',
+            out / 'object_candidates.csv',
             objs,
-            ['region', 'manmade', 'e', 'n', 'points', 'cells', 'median_h_m', 'plane_abs_m', 'fill'],
+            ['region', 'manmade', 'e', 'n', 'points', 'cells', 'median_h_m', 'plane_abs_m', 'echo_abs_m', 'fill'],
         )
         stats['candidate_regions'] = sum(int(a['manmade']) for a in objs)
-        rasters = write_rasters(plan, work, grids, stage, say)
-        lines = contours(plan, grids, stage, say)
-        control = checkpoints(plan, grids, stage)
+        rasters = write_rasters(plan, selection, grids, out, log)
+        lines = contours(plan, grids, out, log)
+        log.tick(0.4)
+        control = checkpoints(plan, grids, out)
         if control['state'] != 'checked':
-            say('未完成独立地面检查点检核', control['state'])
-        update('colour')
-        color = req['color']
-        kind = color['kind']
-        rgb = None if not kind else ColorMap(prepare(color['scene'], cache / 'ortho', say), Surface(plan))
+            log({'absent': '没有独立地面检查点，绝对高程精度未检核'}.get(control['state'], '独立检查点未能用于检核'))
+        rgb = None if not kind else ColorMap(prepare(color['scene'], imagery, log), Surface(plan))
         if kind == 3:
-            rgb.supplement = ColorMap(prepare(color['supplement'], cache / 'ortho', say), Surface(plan))
-            say('实测正射优先。仅在无色区域采样经检核的同日可见光。')
+            rgb.supplement = ColorMap(prepare(color['supplement'], imagery, log), Surface(plan))
+            log('实测正射优先。仅在无色区域采样经检核的同日可见光。')
         if not rgb:
-            say('无经过确认的同日配套影像，保留无色标志')
-        update('point_cloud')
-        las = write_las(plan, work, grids, stage, rgb, kind, say)
-        update('verify')
-        proof = readback(plan, work, grids, stage, rgb, kind, las, stats, say)
-        if inputs(plan) != req:
+            log('没有同日配套影像，点云不赋色')
+        with log.span(0.42, 0.7):
+            las = write_las(plan, selection, grids, out, rgb, kind, log)
+        with log.span(0.7, 1):
+            readback(plan, selection, grids, out, rgb, kind, las, stats, log)
+        if point_scene(day) != color:
             raise RuntimeError('输入资料在处理期间发生变化')
         file_check(plan)
+        save_report(
+            out / 'status.json',
+            dict(
+                state='completed',
+                pid=os.getpid(),
+                started=started,
+                date=day,
+                destination=str(stage.final),
+                step='passed',
+                updated=clock(),
+            ),
+        )
         info = dict(
             state='completed',
             started=started,
@@ -118,34 +163,20 @@ def produce(plan, log=print, cache=None):
             input_points=plan['points'],
             epsg=plan['epsg'],
             sensor=plan['sensor'],
-            measured=measured,
+            measured=selection.record,
             terrain=stats,
             las=las,
             contours=lines,
             rasters=rasters,
             image=(rgb.meta if rgb else None),
             checkpoints=control,
-            files={p.name: p.stat().st_size for p in stage.iterdir() if p.is_file() and p.name != 'status.json'},
+            files={p.name: p.stat().st_size for p in out.iterdir() if p.is_file() and p.name != 'status.json'},
         )
-        save_json(stage / 'summary.json', info)
-        state.update(state='completed')
-        update('passed')
-        if not valid(stage, req):
+        save_report(out / 'summary.json', info)
+        if not valid(out, req):
             raise RuntimeError('成果汇总核验失败')
-        stage.rename(dest)
-        say('日成果通过', day, las['points'], '点', las['rgb_valid'], '有色', dest)
-        return dest
-    except Exception:
-        state.update(state='failed', trace=traceback.format_exc(), updated=clock())
-        save_json(stage / 'status.json', state)
-        raise
-
-
-def produce_day(day, log=print, cache=None):
-    plans = groups(day)
-    if not plans:
-        raise ValueError('没有当前版本的已验收点云 ' + day)
-    return [produce(g, log, cache) for g in plans]
+    log(f"{day}  日成果通过，{las['points']:,} 点" + (f"，{las['rgb_valid']:,} 点有色" if kind else ''))
+    return stage.final
 
 
 def latest_check(path, m):
@@ -160,17 +191,15 @@ def latest_check(path, m):
     out = path / 'checks' / tag
     file = out / 'result.json'
     if file.is_file():
-        return load(file)
-    import rasterio
-
+        return read(file)
     out.mkdir(exist_ok=True, parents=True)
     with rasterio.open(path / 'dem.tif') as ds:
         data = ds.read(1)[::-1]
         dem = np.where(data != ds.nodata, np.rint((data.astype('f8') - 1000) * 1000), MISSING).astype('i4')
-    result = checkpoints(load(path / 'plan.json'), dict(dem=dem), out, t)
+    result = checkpoints(read(path / 'plan.json'), dict(dem=dem), out, t)
     if files != stamp([t]):
         raise RuntimeError('检查点表正在更新')
     if (out / 'checkpoints.csv').is_file():
         result['table'] = (out / 'checkpoints.csv').relative_to(path).as_posix()
-    save_json(file, result)
+    save_report(file, result)
     return result

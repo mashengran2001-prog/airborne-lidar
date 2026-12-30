@@ -1,18 +1,31 @@
 """Offline field atlas: actual ground, colour, class, height and line ownership rasters."""
 
+import base64
+import colorsys
+import json
+import zlib
+from itertools import combinations
 from pathlib import Path
-import base64, json, hashlib, os, zlib, csv, datetime, colorsys
+
+import laspy
 import numpy as np
-from scipy import ndimage as ndi
 import rasterio as rio
-import laspy, shapefile
+import shapefile
 from PIL import Image, ImageDraw
-from field_sources import Surface, load, HOME, PRODUCTS, clock, save_json
-from field_build import valid, latest_check
-from field_cloud import CloudSample, ensure_cloud
-from field_products import write_table
+from scipy import ndimage as ndi
+
+from combine import difference
+from field_build import latest_check
+from field_cloud import CloudSample
+from field_sources import Surface, clock
+from registration import profile_mm
+from runtime_portable import HOME
+from store import read, save_report
 
 VIEW = '20261228-1'
+MAX_WEBP = 16383  # The format allows no longer side.
+# Only images written here are opened again, so Pillow's limit for untrusted files does not apply.
+Image.MAX_IMAGE_PIXELS = None
 TERRAIN = ['#185963', '#4c9284', '#95bf8f', '#d7d392', '#dbb479', '#aa794d', '#ede0c4']
 HAG = ['#123644', '#246269', '#4f9c79', '#b3da88', '#f7c05b', '#db6d43', '#a6384d']
 CLASS = ['#000000', '#998973', '#7cafa7', '#bae454', '#56ae39', '#205e39', '#ff733f']
@@ -34,7 +47,7 @@ def webp(p, col, mask, exact=False):
     rgba[:, :, :3] = col
     rgba[:, :, 3] = mask.astype('u1') * 255
     image = Image.fromarray(rgba)
-    if max(image.size) > 16383:
+    if max(image.size) > MAX_WEBP:
         image.thumbnail((16000, 16000), Image.Resampling.LANCZOS)
     image.save(p, format='WEBP', lossless=exact, quality=91, method=2)
     with Image.open(p) as im:
@@ -75,7 +88,7 @@ def maps(path, out, s, m, log):
     ):
         raise ValueError('剖面数据回读不符')
     del delta, profile, packed
-    log('生成地形晕渲、实测范围与等高线 ' + path.name)
+    log('生成地形晕渲、实测范围和等高线图')
     a = ndi.gaussian_filter(np.where(known, dem, 0), 1.3) / np.maximum(
         ndi.gaussian_filter(known.astype('f4'), 1.3), 0.000001
     )
@@ -106,15 +119,19 @@ def maps(path, out, s, m, log):
             major = item.record[2]
             xy = [((x - s.x0) * 2, (s.y1 - y) * 2) for x, y in item.shape.points]
             draw.line(xy, fill=(28, 37, 34, 203 if major else 100), width=2 if major else 1)
+    if max(overlay.size) > MAX_WEBP:
+        overlay.thumbnail((16000, 16000), Image.Resampling.LANCZOS)
     overlay.save(out / 'lines.webp', format='WEBP', lossless=True, method=1)
     del overlay, draw
-    log('从已核对的 LAS 逐点汇总类别及有效颜色 ' + path.name)
+    log('从分类点云生成剖面和三维预览')
     classes = np.zeros(s.half[0] * s.half[1], 'u1')
     colors = np.zeros((s.ny * s.nx, 3), 'u1')
     sampler = CloudSample(path, m, log)
+    total = max(1, m['las']['points'])
     with laspy.open(path / 'classified.las') as src:
         for block in src.chunk_iterator(1500000):
             a = block.array
+            log.tick(sampler.cursor / total)
             sampler.take(a)
             x = a['X']
             y = a['Y']
@@ -136,59 +153,22 @@ def make_assets(path, m, log):
     assets = path / 'view'
     record = assets / 'view.json'
     try:
-        ck = load(record)
+        ck = read(record)
         if ck.get('version') == VIEW and all((assets / k).stat().st_size == v for k, v in ck['files'].items()):
             return
     except (OSError, ValueError, KeyError):
         pass
     assets.mkdir(exist_ok=True)
-    s = Surface(load(path / 'plan.json'))
+    s = Surface(read(path / 'plan.json'))
     maps(path, assets, s, m, log)
     files = {i.name: i.stat().st_size for i in assets.glob('*') if i.suffix in ('.js', '.webp')}
     if len(files) != 8:
         raise ValueError('图层文件不完整')
-    save_json(record, dict(version=VIEW, files=files, created=clock()))
-
-
-def active_sets():
-    # A flight can appear in one current scene only. Keep all older folders on disk.
-    candidates = []
-    for p in PRODUCTS.glob('20*'):
-        if not valid(p):
-            continue
-        m = load(p / 'summary.json')
-        candidates.append((m['completed'], p, m))
-    seen = set()
-    rows = []
-    by_plan = {}
-    for _, p, m in sorted(candidates, reverse=True):
-        key = (m['request']['method'], m['request']['grid_token'])
-        by_plan.setdefault(key, []).append((p, m))
-    for versions in by_plan.values():
-        p, m = versions[0]
-        names = {b['flight'] for b in m['legs']}
-        if names & seen:
-            continue
-        # A previously verified image may be restored after a later colourless build.
-        if len(versions) > 1:
-            from field_color import point_scene
-
-            try:
-                active = point_scene(m['date'])
-                p, m = next(((d, v) for d, v in versions if v['request']['color'] == active), (p, m))
-            except (ValueError, OSError, KeyError):
-                pass
-        seen.update(names)
-        rows.append((p, m))
-    return sorted(rows, key=lambda row: (row[1]['date'], row[1]['reference']))
+    save_report(record, dict(version=VIEW, files=files, created=clock()))
 
 
 def secondary_pairs(path, m):
     """Compare the two secondary flights as actually aligned to the same daily anchor."""
-    from itertools import combinations
-    from combine import difference
-    from registration import profile_mm
-
     others = [leg for leg in m['legs'] if leg['flight'] != m['reference']]
     if len(others) < 2:
         return []
@@ -196,7 +176,7 @@ def secondary_pairs(path, m):
     token = m['request']['grid_token']
     if out.exists():
         try:
-            saved = load(out)
+            saved = read(out)
             if saved['grid_token'] == token:
                 return saved['pairs']
         except (KeyError, OSError, ValueError):
@@ -227,7 +207,7 @@ def secondary_pairs(path, m):
         final = z[r, c].astype('f8')
         adjusted = False
         for leg, sign in ((a, -1), (b, 1)):
-            profile = load(HOME / leg['source'] / 'summary.json').get('cross_profile') or {}
+            profile = read(HOME / leg['source'] / 'summary.json').get('cross_profile') or {}
             if not profile.get('applied'):
                 continue
             if profile['target'] != leg['flight'] or profile['reference'] != m['reference']:
@@ -254,16 +234,20 @@ def secondary_pairs(path, m):
             )
         )
     out.parent.mkdir(exist_ok=True)
-    save_json(out, dict(grid_token=token, pairs=results))
+    save_report(out, dict(grid_token=token, pairs=results))
     return results
 
 
-def scene_details(path, m):
+def scene_details(path, m, joints_by_source):
+    """Everything the terrain page shows for one day.
+
+    `joints_by_source` maps the folder names of two joined results to the folder of their joint cloud.
+    """
     legs = []
     joints = []
     along = []
     for leg in m['legs']:
-        single = load(HOME / leg['folder'] / 'summary.json')
+        single = read(HOME / leg['folder'] / 'summary.json')
         nav = single['navigation']
         legs.append(
             dict(
@@ -281,30 +265,20 @@ def scene_details(path, m):
         )
         if leg['source'] == leg['folder']:
             continue
-        jm = load(HOME / leg['source'] / 'summary.json')
+        jm = read(HOME / leg['source'] / 'summary.json')
         if (jm.get('cross_profile') or {}).get('along_nodes'):
             along.append(leg['flight'])
-        raw_directories = [
+        # The original clouds of the same two flights are joined as well, for the comparison before adjustment.
+        originals = tuple(
             Path(next(k['raw'] for k in m['legs'] if k['flight'] == v['flight'])).name for v in jm['legs']
-        ]
-        raw_joint = None
-        raw_path = None
-        for candidate in sorted((HOME / 'bundles').glob(m['date'] + '_*'), reverse=True):
-            try:
-                other = load(candidate / 'summary.json')
-                if other.get('leveling') or [l['directory'] for l in other['legs']] != raw_directories:
-                    continue
-                if load(candidate / 'status.json')['state'] != 'completed':
-                    continue
-                if load(candidate / 'point_check.json')['state'] != 'passed':
-                    continue
-                raw_joint = other
-                raw_path = candidate.relative_to(HOME).as_posix()
-                break
-            except (OSError, ValueError, KeyError):
-                continue
-        metric = lambda d, k: round(d[k] * 100, 4) if d and d.get(k) != None else None
-        a = raw_joint['cross'] if raw_joint else None
+        )
+        raw_folder = joints_by_source.get(originals)
+        raw_path = raw_folder.relative_to(HOME).as_posix() if raw_folder else None
+
+        def metric(d, k):
+            return round(d[k] * 100, 4) if d and d.get(k) is not None else None
+
+        a = read(raw_folder / 'summary.json')['cross'] if raw_folder else None
         b = jm.get('cross_before')
         c = jm['cross']
         joints.append(
@@ -330,7 +304,7 @@ def scene_details(path, m):
     kind = colour['kind']
     image = None
     if kind in (2, 3):
-        md = load(Path(colour['supplement' if kind == 3 else 'scene']['input'][1]['path']))
+        md = read(Path(colour['supplement' if kind == 3 else 'scene']['input'][1]['path']))
         image = dict(frames=md['frames'], dates=md['tie_dates'], median_px=md['median_px'])
     return dict(
         id=path.name,

@@ -228,7 +228,10 @@ def _normal_equations(intervals, state):
     dt = h[:, None]
     delta, specific, predicted, rotations = intervals.increments(state)
     starts = intervals.k[:-1]
-    summed = lambda x: np.add.reduceat(x, starts, axis=0)
+
+    def summed(x):
+        return np.add.reduceat(x, starts, axis=0)
+
     dv = summed(delta)
     dp = summed(delta * intervals.remain[:, None])
     r = np.column_stack(

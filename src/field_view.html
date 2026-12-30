@@ -21,7 +21,7 @@ dl{display:grid;grid-template-columns:1fr auto;column-gap:10px;row-gap:7px}dt{co
 <header class="top"><section><div class="brand">
 <svg width="46" height="46" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 32 13 13 32 4 44 17 38 34 17 44Z"/><path d="M9 30 17 16 31 10 39 18 34 30 18 39Z"/><path d="m15 28 5-9 10-4 4 6-4 7-10 5Z"/><path d="m21 26 3-5 4-1 1 4-5 4Z"/><circle cx="24" cy="24" r="1" fill="currentColor"/></svg>
 <div><h1>80 米机载激光雷达 · 接缝优化</h1><small>FIELD ATLAS　/　CGCS2000　·　114°E</small></div></div>
-<nav class="nav"><a href="../results.html">原值与平差点云 ↗</a><a href="../算法对照.html">历史成果对照 ↗</a><a href="days.csv">下载各日汇总</a></nav></section></header>
+<nav class="nav"><a href="导入说明.txt">导入说明</a><a href="flights.csv">架次清单</a><a href="days.csv">下载各日汇总</a></nav></section></header>
 <main><div class="title"><div id="tabs" class="tabs" aria-label="测次选择"></div><span id="total"></span></div>
 <div class="layout"><div class="maincol"><section class="box">
 <div class="tools"><div class="flex" id="modes"></div><div class="flex"><label><input id="lines" type="checkbox">等高线</label><button id="focus">试验区</button><a id="open3d" style="margin-left:5px;padding:5px 10px;background:#e0f2e7;border-radius:5px;text-decoration:none" hidden>三维点云 ↗</a></div></div>
@@ -34,9 +34,9 @@ dl{display:grid;grid-template-columns:1fr auto;column-gap:10px;row-gap:7px}dt{co
 </div>
 <aside class="side"><section class="box pad" id="stats"></section><section class="box pad" id="deliver"></section></aside></div>
 <section class="box pad wide"><div class="row"><h2>各测次处理结果</h2><span class="tiny">同一天的每个架次只计一次</span></div><div id="batch" class="overflow"></div>
-<div class="rule"></div><div class="evidence"><div><h3>点云与高程</h3><p>原值、相对高程平差、去重分类各自保留。实测格网内按航迹距离选带，地面模型使用地面类中位高程和局部三角插值。高程为椭球高。接缝统计仅反映重复测量的一致性。</p></div>
+<div class="rule"></div><div class="evidence"><div><h3>点云与高程</h3><p>原值、相对高程平差、去重分类各自保留。先按航迹距离选带，再从交界处选取地面衔接更好的实测航带。地面模型使用地面类中位高程和局部三角插值。高程为椭球高。接缝统计仅反映重复测量的一致性。</p></div>
 <div><h3>分类与影像</h3><p>设施候选先按连续性和面形识别。离地 0.5 至 1 米、1 至 3 米、3 米及以上分别为低、中、高植被候选，未确定的点保留 1 类。图上优先显示格内较高类别号。无同日颜色的点仍保存在 LAS 中。</p></div></div></section>
-<footer class="row"><span>离线查看 · 图层为预览，测量请使用 LAS、GeoTIFF 或等高线原文件。</span><a href="../README.md">处理说明与输入格式</a></footer>
+<footer class="row"><span>离线查看 · 图层为预览，测量请使用 LAS、GeoTIFF 或等高线原文件。</span><a href="导入说明.txt">导入说明</a></footer>
 </main>
 <script>
 'use strict';

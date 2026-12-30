@@ -5,13 +5,15 @@ the local reference without changing vertical coordinates or fitting any LAS.
 """
 
 from __future__ import annotations
+
+import struct
 from collections import Counter
 from datetime import date
-import struct
+
 import numpy as np
 
-from carrier import C, WAVELENGTH, RANGE, ephemeris, satellite
-from navigation import EARTH_RATE, LocalFrame, TO_LLH
+from carrier import RANGE, WAVELENGTH, C, ephemeris, satellite
+from navigation import EARTH_RATE, TO_LLH, LocalFrame
 from survey import GPS_EPOCH, WEEK, gnss_packets
 
 LAM = np.array([WAVELENGTH, C / 1227.60e6])

@@ -8,4 +8,11 @@ quote-style = "preserve"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "PLE"]
-ignore = ["E501", "E741"]
+ignore = ["E501", "E741", "B007", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/runner.py" = ["E402"]  # thread limits must be set before numpy is imported
+"src/ui_widgets.py" = ["B008"]  # Qt model signatures
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

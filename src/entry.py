@@ -1,16 +1,28 @@
 """GUI and worker entry points in a single distribution."""
 
-import sys, os, ctypes, traceback, contextlib, re, time
-from pathlib import Path
+import contextlib
 import multiprocessing
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import winapi
+
+TITLE = '机载激光点云处理'
+JOB_NAME = re.compile(r'\d{8}-\d{6}-[0-9a-f]{8}')
 
 
 def run_worker(path, action):
-    from project_ui import STATE, load, save, now
+    """Run one submitted request and leave a final record in every case."""
+    from runtime_portable import STATE
+    from store import load, now, save
 
     folder = Path(path).resolve(strict=True)
     parent = STATE / ('scans' if action == 'scan' else 'tasks')
-    if folder.parent != parent or not re.fullmatch(r'\d{8}-\d{6}-[0-9a-f]{8}', folder.name):
+    if folder.parent != parent or not JOB_NAME.fullmatch(folder.name):
         raise ValueError('无效的本地作业目录')
     req = load(folder / 'request.json', {})
     if req.get('action') != action or req.get('id') != folder.name or (folder / 'progress.json').exists():
@@ -20,29 +32,37 @@ def run_worker(path, action):
         contextlib.redirect_stdout(stream),
         contextlib.redirect_stderr(stream),
     ):
-        state = dict(state='running', worker_pid=os.getpid(), started=now())
+        state = dict(state='running', worker_pid=os.getpid(), started=now(), started_at=time.time())
         save(folder / 'status.json', state)
+        from progress import Cancelled
+
+        batch, field = None, ''
         try:
             from runner import Batch
 
             batch = Batch(folder)
             batch.run()
+            outcome, note, code = 'completed', '', 0
+        except Cancelled:
+            outcome, note, code = 'cancelled', '已停止，未保存成果。已核验的中间结果会在下次复用', 0
         except BaseException as error:
+            from problems import explain
+
             detail = traceback.format_exc()
-            (folder / 'error.log').write_text(detail, encoding='utf8')
-            print(detail, flush=True)
-            old = load(folder / 'progress.json', {})
-            msg = str(error) or type(error).__name__
-            old.update(
-                state='failed', message=msg, updated=now(), events=old.get('events', []) + [now()[11:] + '  ' + msg]
-            )
-            save(folder / 'progress.json', old)
-            state.update(state='failed', finished=now(), exit_code=1, error=msg)
-            save(folder / 'status.json', state)
-            return 1
-        state.update(state='completed', finished=now(), exit_code=0)
+            with contextlib.suppress(OSError):  # a full disk must not hide the reason
+                (folder / 'error.log').write_text(detail, encoding='utf8')
+                print(detail, flush=True)
+            folders = [STATE, req.get('settings', {}).get('output')]
+            outcome, note, code = 'failed', explain(error, folders), 1
+            field = getattr(error, 'field', '')
+        if outcome != 'completed':
+            if batch:
+                batch.log.finish(note, outcome, field=field)
+            else:
+                save(folder / 'progress.json', dict(state=outcome, message=note, updated=now(), events=[note]))
+        state.update(state=outcome, finished=now(), exit_code=code, error=note)
         save(folder / 'status.json', state)
-        return 0
+        return code
 
 
 def launch():
@@ -51,8 +71,8 @@ def launch():
     from runtime_portable import STATE
 
     STATE.mkdir(parents=True, exist_ok=True)
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('AirborneLiDAR.Desktop')
-    from workbench import main
+    winapi.name_application('AirborneLiDAR.Desktop')
+    from ui_window import main
 
     return main()
 
@@ -69,13 +89,6 @@ if __name__ == '__main__':
             p.write_text(err, encoding='utf8')
         except OSError:
             pass
-        session = ctypes.c_uint32()
-        if (
-            len(sys.argv) == 1
-            and ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
-            and session.value
-        ):
-            ctypes.windll.user32.MessageBoxW(
-                None, '启动未完成，请检查本地配置或查看日志。\n' + str(p), '机载激光点云处理', 0x10
-            )
+        if len(sys.argv) == 1:
+            winapi.startup_message(TITLE, '启动未完成，请检查本地配置或查看日志。\n' + str(p))
         sys.exit(1)

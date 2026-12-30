@@ -1,21 +1,27 @@
-"""Windows offline batch controller. No edits to the receiver's paths or modules on disk."""
+"""One processing job from the selected flights to the delivered folder."""
 
 import hashlib
 import json
-import sys
 import shutil
 from pathlib import Path
-from itertools import combinations
-from project_ui import HOME, UI, PROJECT, KNOWN, load, save, now, checked_output
 
-from runtime_portable import PROFILE
-
-RELEASE = Path(PROFILE["delivery_records"]) if PROFILE.get("delivery_records") else HOME / "released"
-import auto, lidar, survey, verify_joint, catalog, combine
+import combine
 import field_build as fb
 import field_smart as smart
 import field_sources as source
-from seams_ui import refined_measure
+import lidar
+import reuse
+import space
+import survey
+from delivery import deliver
+from laser import estimate_returns
+from runtime_portable import HOME, KNOWN, PROFILE, PROJECT
+from seam_refine import refined_measure
+from store import clean, load, stamp
+from winapi import single_instance
+
+RELEASED = Path(PROFILE['delivery_records']) if PROFILE.get('delivery_records') else HOME / 'released'
+SEAM_METHOD = '117b4f26ab92059cf000430cfa3ef69ab337a9c39064d98cbb6da26371795f8a'
 
 
 def require(ok, message):
@@ -23,110 +29,175 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def originals(batch, flights, work):
-    cfg = batch.settings
-    raw = Path(cfg['raw'].strip().strip('"')).resolve()
-    device = Path(cfg['device'].strip().strip('"')).resolve()
+class Engine:
+    """Folders for intermediate results of this program. Older results in `HOME` are only read."""
+
+    def __init__(self, base):
+        self.base = base
+        self.runs = base / 'runs'
+        self.bundles = base / 'bundles'
+        self.first_pass = base / 'baseline'
+        self.products = base / 'smoothed'
+        self.exports = base / 'SmartPointCloud'
+        self.imagery = base / 'ortho'
+        for folder in (self.runs, self.bundles):
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def sweep(self):
+        """Remove leftovers of jobs that were killed or cut off by a power failure.
+
+        Only one job runs at a time, so nothing else can be using these folders.
+        """
+        for pattern in ('.preparing_*', '.writing_*'):
+            for parent in (self.first_pass, self.products, self.exports):
+                for folder in parent.glob(pattern):
+                    shutil.rmtree(folder, ignore_errors=True)
+        for parent in (self.runs, self.bundles):
+            for folder in parent.iterdir():
+                if folder.is_dir() and load(folder / 'status.json', {}).get('state') != 'completed':
+                    shutil.rmtree(folder, ignore_errors=True)
+        # Version 1.0 kept temporary grids of finished products here.
+        for name in ('cache', 'refined_cache'):
+            shutil.rmtree(self.base / name, ignore_errors=True)
+
+    def make_room(self, needed, days, log):
+        """Delete the oldest intermediate results of other days until `needed` bytes are free.
+
+        They only save time when the same flights are processed again. Delivered results are complete copies.
+        """
+        if space.free(self.base) >= needed:
+            return
+        kept = (self.runs, self.bundles, self.first_pass, self.products, self.exports)
+        old = [
+            p for parent in kept if parent.is_dir() for p in parent.iterdir() if p.is_dir() and p.name[:8] not in days
+        ]
+        removed = 0
+        for path in sorted(old, key=lambda p: p.stat().st_mtime):
+            size = space.folder_size(path)
+            shutil.rmtree(path, ignore_errors=True)
+            removed += size
+            if space.free(self.base) >= needed:
+                break
+        if removed:
+            log(f'已清理 {space.size_text(removed)} 较早日期的中间结果，为本次处理腾出空间')
+
+
+def solved(batch, flights, engine):
+    """Finished original and adjusted results of the selected flights whose inputs are unchanged."""
+    if not batch.settings['reuse']:
+        return {}
+    device = Path(clean(batch.settings['device'])).resolve()
+    full = batch.settings['mode'] == 'smooth'
+    found = {name: earlier(name, stamp(f.files() + [device]), full, engine) for name, f in flights.items()}
+    return {name: pair for name, pair in found.items() if pair[0]}
+
+
+def check_space(batch, flights, ready, engine, root):
+    """Stop before hours of computation if the results cannot fit on the drives."""
+    mode, size = batch.settings['mode'], space.size_text
+    returns = {name: estimate_returns([p for s in f.strips.values() for p in s]) for name, f in flights.items()}
+    work, results = space.needed(returns, mode, ready)
+    together = space.same_disk(engine.base, root)
+    engine.make_room(work + results if together else work, {n[:8] for n in flights}, batch.log)
+    batch.log(
+        f'预计中间结果 {size(work)}（{space.disk(engine.base)} 可用 {size(space.free(engine.base))}），'
+        f'成果 {size(results)}（{space.disk(root)} 可用 {size(space.free(root))}）'
+    )
+    # The estimate can be some percent too high, so a job that nearly fits may start.
+    short = space.shortage(0.9 * work, 0.9 * results, engine.base, root)
+    if short:
+        raise OSError(short)
+
+
+def originals(batch, flights, ready, engine):
+    """The original and the adjusted cloud of every flight. `ready` holds those solved before."""
+    log, cfg = batch.log, batch.settings
+    raw = Path(clean(cfg['raw'])).resolve()
+    device = Path(clean(cfg['device'])).resolve()
     full = cfg['mode'] == 'smooth'
-    # This interpreter is created for one request. Only its own run directories
-    # may receive new files. Leave the legacy live catalog alone.
-    lidar.RUNS = work / 'runs'
-    verify_joint.BASE = work
-    catalog.write_catalog = lambda: None
-    combine.write_catalog = lambda: None
-
-    def selected(root, name):
-        require(root == raw and name in flights, '所选架次变化')
-        return {name: flights[name]}, []
-
-    lidar.discover = selected
+    size = {name: sum(p.stat().st_size for paths in f.strips.values() for p in paths) for name, f in flights.items()}
+    whole, before = sum(size.values()), 0
     items = {}
-    for idx, (name, f) in enumerate(sorted(flights.items())):
-        batch.update(name + '  核对输入和已验收的点云', step='solve', done=idx)
-        with auto.single_instance(auto.STATE / (name + '.lock')) as locked:
+    for idx, (name, flight) in enumerate(sorted(flights.items())):
+        log(name + '  核对输入', step='solve', done=idx)
+        with (
+            single_instance(HOME / 'state' / (name + '.lock')) as locked,
+            log.span(before / whole, (before + size[name]) / whole),
+        ):
             require(locked, '自动接收正在处理 ' + name + '，请稍后重试')
-            inputs = lidar.stamp(f.files() + [device])
+            inputs = stamp(flight.files() + [device])
             digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
             require(digest == batch.req['selected'][name], '采集文件已改变，请重新扫描')
-            first = adjusted = None
-            if cfg['reuse']:
-                for root in [HOME, work]:
-                    auto.RUNS = root / 'runs'
-                    first = auto.verified(name, inputs)
-                    if not first:
-                        continue
-                    if full and load(first / 'summary.json').get('pairs_before'):
-                        adjusted = auto.verified(name, inputs, True, first.name)
-                        if not adjusted:
-                            first = None
-                            continue
-                    try:
-                        for d in (first, adjusted):
-                            if d:
-                                source.checked(d, load(d / 'summary.json'))
-                    except (ValueError, OSError, KeyError):
-                        first = adjusted = None
-                        continue
-                    break
+            first, adjusted = ready.get(name, (None, None))
             if first:
-                batch.update(name + '  复用输入一致且已核验的解算成果')
+                log(name + '  复用输入一致且已核验的解算成果')
             else:
-                batch.update(name + '  从机载固定解和原始回波开始解算')
-                auto.RUNS = work / 'runs'
-                first = lidar.process(raw, name, device=device, log=batch.update, also_level=full)
-                if full and load(first / 'summary.json').get('pairs_before'):
-                    adjusted = auto.verified(name, inputs, True, first.name)
-                    require(adjusted, '平差点云未通过配对核验')
-            for flag, d in [(False, first), (True, adjusted)]:
-                if d is None:
+                log(name + '  从机载固定解和原始回波开始解算')
+                first, adjusted = lidar.process(raw, flight, device, engine.runs, log, also_level=full)
+            for flag, folder in ((False, first), (True, adjusted)):
+                if folder is None:
                     continue
-                m = load(d / 'summary.json')
-                source.checked(d, m)
+                m = load(folder / 'summary.json')
+                source.checked(folder, m)
                 require(m['flight'] == name and survey.result_is_80(m), '仅处理已确认的 80 米架次')
-                items[name, flag] = (d, m)
-            batch.update(name + '  原值核验通过', done=idx + 1)
+                items[name, flag] = (folder, m)
+        before += size[name]
+        log(name + '  核验通过', done=idx + 1)
     return items
 
 
-class RunPaths:
-    """Resolve each already-verified source inside the read-back function."""
-
-    def __init__(self, items):
-        self.byname = {d.name: d for d, m in items.values()}
-
-    def __truediv__(self, part):
-        if part == 'runs':
-            return self
-        return self.byname[part]
-
-
-def plans_for(items, work, log):
-    verify_joint.BASE = RunPaths(items)
-    combine.BUNDLES = work / 'bundles'
-    combine.BUNDLES.mkdir(exist_ok=True)
-    source.latest = lambda: items
-    all_joints = {}
-    for fi, se in combinations(sorted(items), 2):
-        if fi[1] != se[1] or fi[0][:8] != se[0][:8]:
+def earlier(name, inputs, full, engine):
+    """Finished results of the same inputs. A full job needs the adjusted cloud as well if strips overlap."""
+    for runs in (HOME / 'runs', engine.runs):
+        first = reuse.verified(runs, name, inputs)
+        if not first:
             continue
-        args = [items[fi], items[se]]
-        if not combine.sites_compatible(args[0][1], args[1][1]):
+        adjusted = None
+        if full and load(first / 'summary.json').get('pairs_before'):
+            adjusted = reuse.verified(runs, name, inputs, True, first.name)
+            if not adjusted:
+                continue
+        try:
+            for folder in filter(None, (first, adjusted)):
+                source.checked(folder, load(folder / 'summary.json'))
+        except (ValueError, OSError, KeyError):
             continue
-        combine.BUNDLES = HOME / 'bundles'
-        done = combine.find_existing(args)
-        combine.BUNDLES = work / 'bundles'
-        if not done:
-            done = combine.combine(args, log=log)
-        if done:
-            source.checked(done, load(done / 'summary.json'))
-            all_joints[tuple(d.name for d, m in args)] = done
-    source.find_existing = lambda jobs: all_joints.get(tuple(d.name for d, m in jobs))
-    plans = [plan for day in sorted({nm[:8] for nm, flag in items}) for plan in source.groups(day)]
+        return first, adjusted
+    return None, None
+
+
+def plans_for(items, engine, log):
+    """Join flights of one day where needed and describe the day products to build.
+
+    Only pairs that a plan really uses are joined: each further flight of a day with the largest one.
+    """
+    joints = {}
+    flights = {name for name, _ in items}
+    days = sorted({name[:8] for name in flights})
+    expected = 2 * max(1, len(flights) - len(days))
+
+    def join(jobs):
+        key = tuple(folder.name for folder, _ in jobs)
+        if key not in joints:
+            k = min(len(joints), expected - 1)
+            with log.span(k / expected, (k + 1) / expected):
+                done = combine.find_existing(jobs, HOME / 'bundles') or combine.combine(jobs, engine.bundles, log)
+            if done:
+                source.checked(done, load(done / 'summary.json'))
+            joints[key] = done
+        return joints[key]
+
+    plans = [plan for day in days for plan in source.groups(day, items, join)]
     require(
-        sorted(x['flight'] for p in plans for x in p['legs']) == sorted(n for n, a in items if not a),
-        '接缝计划与所选架次不一致',
+        sorted(leg['flight'] for plan in plans for leg in plan['legs']) == sorted(flights), '接缝计划与所选架次不一致'
     )
-    return plans, all_joints
+    # The original clouds of the same pairs show the seams before adjustment.
+    for plan in plans:
+        for leg in plan['legs']:
+            if leg['source'] != leg['folder']:
+                pair = load(HOME / leg['source'] / 'summary.json')['legs']
+                join([items[x['flight'], False] for x in pair])
+    return plans, {key: folder for key, folder in joints.items() if folder}
 
 
 def archived(plan):
@@ -136,78 +207,65 @@ def archived(plan):
     path = base / 'products'
     try:
         if not fb.valid(path) or plan != load(path / 'plan.json'):
-            return
+            return None
         m = load(path / 'summary.json')
-        if not m.get('measured', {}).get('seam_choice') or m['request']['color'] != fb.inputs(plan)['color']:
-            return
-        check = load(RELEASE / (day + '.json'))
-        if not check or check['state'] != 'passed':
-            return
-        if any(
-            (base / k).stat().st_size != z['bytes'] or (base / k).stat().st_mtime_ns != z['mtime_ns']
-            for k, z in check['files'].items()
+        if (
+            not m.get('measured', {}).get('seam_choice')
+            or m['request']['method'] != seam_request(plan, [])['method']
+            or m['request']['color'] != fb.inputs(plan)['color']
         ):
-            return
-        if any(
-            not (root / day / d / l['flight'][-5:] / 'report.html').is_file()
-            for l in plan['legs']
-            for d, root in [('raw', PROJECT)]
-        ):
-            return
+            return None
+        check = load(RELEASED / (day + '.json'))
+        if not check or check['state'] != 'passed' or not intact(base, check['files']):
+            return None
+        if any(not (PROJECT / day / 'raw' / leg['flight'][-5:] / 'report.html').is_file() for leg in plan['legs']):
+            return None
         source.file_check(plan)
         return base
     except (OSError, ValueError, TypeError, KeyError):
-        return
+        return None
 
 
-def produce(plan, work, log):
-    day = plan['date']
+def intact(folder, files):
+    """True if every listed file still has its recorded size and modification time."""
+    for name, row in files.items():
+        path = folder / name
+        if not path.resolve().is_relative_to(folder):
+            return False
+        st = path.stat()
+        if st.st_size != row['bytes'] or st.st_mtime_ns != row['mtime_ns']:
+            return False
+    return True
+
+
+def seam_request(plan, proof):
+    request = fb.inputs(plan)
+    request['method'] += '-boundary-choice'
+    request['seams'] = dict(original=proof, code=SEAM_METHOD)
+    return request
+
+
+def produce(plan, engine, log):
+    """First strip selection, boundary refinement, classified products and the strip export of one day."""
     source.file_check(plan)
-    fb.PRODUCTS = work / 'baseline'
-    expected = fb.inputs(plan)
-    original = next(
-        (
-            q
-            for q in sorted((HOME / 'products').glob(day + '_*'), reverse=True)
-            if fb.valid(q, expected) and load(q / 'plan.json') == plan
-        ),
-        None,
-    )
-    # Input plan includes the explicit runs, per-file stamps and joint source.
-    original = original or fb.produce(plan, log, cache=work / 'cache')
-    require(fb.valid(original, expected) and load(original / 'plan.json') == plan, '日成果与本次架次不匹配')
-    base_measure = fb.measure
-    base_request = fb.inputs
-    proof = lidar.stamp(
-        [original / k for k in ('summary.json', 'plan.json', 'cover.tif', 'owner.tif', 'dem.tif', 'dem_source.tif')]
-    )
-    code = '117b4f26ab92059cf000430cfa3ef69ab337a9c39064d98cbb6da26371795f8a'
-
-    def refined_request(p):
-        settings = base_request(p)
-        settings['method'] += '-boundary-choice'
-        settings['seams'] = dict(original=proof, code=code)
-        return settings
-
-    try:
-        log(day + '  优化航带交界，保留所选实测点的坐标')
-        fb.inputs = refined_request
-        fb.measure = lambda p, where, notify: refined_measure(p, where, notify, original)
-        fb.PRODUCTS = work / 'smoothed'
-        path = fb.produce(plan, log, cache=work / 'refined_cache')
-        require(fb.valid(path, refined_request(plan)) and load(path / 'plan.json') == plan, '优化成果未通过读取检查')
-    finally:
-        fb.inputs = base_request
-        fb.measure = base_measure
-    smart.BASE = work / 'SmartPointCloud'
-    proof = smart.export(path, log)
-    require(proof == smart.old(path), '分航带 LAS 未通过读取检查')
-    return path, smart.BASE / proof['name'], proof
+    with log.span(0, 0.22):
+        first = fb.first_pass(plan, engine.first_pass, log)
+    request = seam_request(plan, stamp([first / k for k in fb.FIRST_PASS]))
+    log(plan['date'] + '  优化航带交界，保留所选实测点的坐标')
+    with log.span(0.22, 0.8):
+        path = fb.produce(
+            plan, request, lambda: refined_measure(plan, first, log), engine.products, engine.imagery, log
+        )
+    require(fb.valid(path, request) and load(path / 'plan.json') == plan, '优化成果未通过读取检查')
+    with log.span(0.8, 1):
+        proof = smart.export(path, engine.exports, log)
+    return path, engine.exports / proof['name'], proof
 
 
 def prior_result(batch, root):
+    """An earlier delivery of exactly the same flights, method and files."""
     if not batch.settings['reuse']:
-        return
+        return None
     for task in sorted(batch.folder.parent.glob('*'), reverse=True):
         if task == batch.folder:
             continue
@@ -223,18 +281,16 @@ def prior_result(batch, root):
         manifest = load(p / '完成记录.json')
         if not manifest or manifest.get('selected') != batch.req['selected']:
             continue
+        # Original clouds are the same in every version. Products are only current with the current method.
+        if batch.settings['mode'] == 'smooth' and manifest.get('release') != fb.RELEASE:
+            continue
         try:
-            if any(
-                not (p / k).resolve().is_relative_to(p)
-                or (p / k).stat().st_size != row['bytes']
-                or (p / k).stat().st_mtime_ns != row['mtime_ns']
-                for k, row in manifest['files'].items()
-            ):
+            if not intact(p, manifest['files']):
                 continue
+            products = [p / day / 'products' for day in manifest.get('groups', [])]
             if any(
-                m['request']['color'] != fb.inputs(load(p / q / 'products/plan.json'))['color']
-                for q in manifest.get('groups', [])
-                for m in [load(p / q / 'products/summary.json')]
+                load(q / 'summary.json')['request']['color'] != fb.inputs(load(q / 'plan.json'))['color']
+                for q in products
             ):
                 continue
             if previous.get('index') and not Path(previous['index']).is_file():
@@ -242,47 +298,53 @@ def prior_result(batch, root):
             return dict(previous, reused=True, message='所选架次与已完成的成果一致，直接打开原目录')
         except (OSError, TypeError, KeyError, ValueError):
             pass
+    return None
 
 
 def execute(batch, flights, root):
-    reuse = prior_result(batch, root)
-    if reuse:
-        return reuse
-    work = batch.state / 'engine'
-    work.mkdir(parents=True, exist_ok=True)
-    items = originals(batch, flights, work)
-    total_raw = sum(x[1]['cloud']['points'] for (nm, adj), x in items.items() if not adj)
-    joints = {}
-    groups = []
+    """Run the job and return the record of its results."""
+    log = batch.log
+    same = prior_result(batch, root)
+    if same:
+        return same
+    engine = Engine(batch.state / 'engine')
+    engine.sweep()
+    ready = solved(batch, flights, engine)
+    check_space(batch, flights, ready, engine, root)
+    items = originals(batch, flights, ready, engine)
+    total_raw = sum(m['cloud']['points'] for (_, adjusted), (_, m) in items.items() if not adjusted)
+    joints, groups = {}, []
     if batch.settings['mode'] == 'smooth':
-        batch.update('按所选架次检查同日航带重叠', step='build')
-        plans, joints = plans_for(items, work, batch.update)
-        for plan in plans:
+        log('按所选架次检查同日航带重叠', step='build')
+        several = len(flights) > 1
+        with log.span(0, 0.4 if several else 0.02):
+            plans, joints = plans_for(items, engine, log)
+        start = 0.4 if several else 0.02
+        for i, plan in enumerate(plans):
             previous = archived(plan) if batch.settings['reuse'] else None
             if previous:
                 groups.append((plan, previous, None))
-                batch.update(plan['date'] + '  已有相同输入的接缝优化成果')
+                log(plan['date'] + '  已有相同输入的接缝优化成果')
             else:
-                groups.append((plan, None, produce(plan, work, batch.update)))
+                a, b = (start + (1 - start) * k / len(plans) for k in (i, i + 1))
+                with log.span(a, b):
+                    groups.append((plan, None, produce(plan, engine, log)))
         if (
             groups
-            and all(p for g, p, _ in groups)
+            and all(p for _, p, _ in groups)
             and root in (PROJECT, KNOWN)
-            and all((KNOWN / k).is_file() for k in ['index.html', 'cloud.html'])
+            and all((KNOWN / k).is_file() for k in ('index.html', 'cloud.html'))
         ):
-            answer = dict(
+            return dict(
                 folder=str(KNOWN),
                 index=str(KNOWN / 'index.html'),
                 cloud=str(KNOWN / 'cloud.html'),
                 selected=sorted(flights),
                 anchor='white_' + groups[0][0]['date'],
                 reused=True,
-                points=sum(load(p / 'manifest.json')['points'] for g, p, _ in groups),
+                points=sum(load(p / 'manifest.json')['points'] for _, p, _ in groups),
                 raw=total_raw,
                 message='所选架次的优化版已经核验，原目录可直接查看',
             )
-            return answer
-    batch.update('准备写入选定的成果目录', step='export')
-    from delivery_ui import deliver
-
+    log('准备写入选定的成果目录', step='export')
     return deliver(batch, root, items, groups, joints, total_raw)
