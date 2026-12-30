@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>机载激光雷达 · 航带拼接</title>
+<style>
+:root{font:14px/1.55 Inter,"Microsoft YaHei UI","Segoe UI",sans-serif;color:#172e36;background:#f4f6f5;--muted:#64787e;--line:#dce4e2;--ink:#112936;--green:#0b7262}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+body{max-width:1920px;margin:auto}
+button,a{font:inherit;cursor:pointer}
+button{border:1px solid var(--line);color:inherit;background:white;border-radius:6px;padding:7px 13px;transition:background .15s}
+button:hover{background:#e6efec}
+button:disabled{opacity:.4;cursor:default}
+button[aria-pressed=true]{background:var(--green);color:#fff;border-color:var(--green)}
+header{display:flex;justify-content:space-between;align-items:center;padding:18px 28px;background:white;border-bottom:1px solid var(--line);gap:14px}
+h1{font-size:21px;letter-spacing:.2px}
+small{color:var(--muted);font-size:12px}
+a{color:var(--green);text-underline-offset:3px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 327px;gap:18px;padding:20px 26px}
+main{align-items:start}#pairTable{max-height:270px;overflow:auto}#lines{max-height:205px;overflow:auto}#pairTable thead{position:sticky;top:0;background:#fff}section,aside{background:white;border:1px solid var(--line);border-radius:11px;overflow:hidden}
+.tools,.group,.row,.scale,.colhead{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tools,.row,.colhead{justify-content:space-between}
+.tools{padding:13px 15px;gap:10px}
+.tools .group[data-tabs] button:not([aria-pressed=true]){border-color:transparent}
+.map{height:clamp(420px,65vh,900px);position:relative;background:#111f2c;overflow:hidden;isolation:isolate}
+.map canvas{display:block;touch-action:none;cursor:grab;width:100%;height:100%}
+.map canvas:active{cursor:grabbing}
+.overlay{position:absolute;color:#f7fbfd;pointer-events:none;font-size:12px;text-shadow:0 1px 4px #081420;letter-spacing:.5px}
+#north{top:17px;left:23px;text-align:center;font-size:14px}
+#north span{font-size:24px;display:block;height:24px}
+#scale{bottom:18px;left:19px;text-align:center;border-bottom:2px solid white}
+#coords{right:20px;bottom:14px;font-variant-numeric:tabular-nums;background:#11222fbc;padding:4px 8px;border-radius:4px}
+#floating{top:18px;right:18px;display:flex;gap:5px;position:absolute}
+#floating button{height:32px;padding:0 11px;color:white;background:#223644cf;border-color:#4e626d;font-size:16px}
+#legend{padding:13px 18px;min-height:52px;gap:10px}
+#legend .ramp{height:8px;flex:1;max-width:230px;border-radius:6px}
+#hint{padding:0 18px 14px;color:var(--muted);font-size:13px}
+aside>div{padding:17px 20px;border-bottom:1px solid var(--line)}
+aside>div:last-child{border:0}
+h2{font-size:15px;margin-bottom:10px}
+strong{font-weight:600;font-variant-numeric:tabular-nums}
+.big{font:600 27px/1.4 "Segoe UI",sans-serif;color:var(--ink);letter-spacing:-.6px}
+.row{margin:6px 0;font-size:13px}
+.row>span:first-child{color:var(--muted)}
+.swatch{display:inline-block;width:9px;height:9px;margin-right:7px;border-radius:2px}
+table{width:100%;font-variant-numeric:tabular-nums;border-collapse:collapse;text-align:right;font-size:12px}
+th{font-weight:400;color:var(--muted)}
+th:first-child,td:first-child{text-align:left}
+th,td{padding:5px 0}
+td{border-top:1px solid var(--line)}
+#profileBox{padding:14px 18px;border-top:1px solid var(--line)}
+#profileBox canvas{width:100%;height:210px;display:block}
+#profileBox[hidden],#north[hidden],#scale[hidden]{display:none}
+.meta{grid-column:1/-1}
+details{padding:16px 20px}
+summary{font-weight:600;cursor:pointer}
+details p{margin-top:10px;font-size:13px;color:#405761;max-width:1100px}
+details pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 "Cascadia Mono",Consolas,"Microsoft YaHei UI",monospace}
+.files{display:flex;flex-wrap:wrap;gap:10px 16px}
+.files a{font-size:13px}
+@media(max-width:1020px){main{grid-template-columns:1fr;padding:12px}aside{display:grid;grid-template-columns:repeat(2,1fr)}header{padding:14px 18px}.map{height:56vh}}
+@media(max-width:620px){aside{display:block}h1{font-size:17px}.tools,.group{gap:4px}.tools{padding:9px}button{font-size:13px;padding:6px 9px}header{align-items:flex-start;flex-direction:column}.map{height:430px}#coords{bottom:38px;font-size:10px}}
+</style></head><body>
+<header><div><h1 id="title"></h1><small id="subtitle"></small></div><a href="mosaic.las" download>保存拼接点云 LAS</a></header>
+<main>
+<section>
+<div class="tools">
+<div class="group" data-tabs><button data-mode="height" aria-pressed="true">高程</button><button data-mode="intensity">强度</button><button data-mode="strip">航带</button><button data-mode="coverage">重叠</button><button data-mode="cloud">三维点云</button></div>
+<div class="group"><button id="cut">画剖面</button><button id="home">全图</button></div>
+</div>
+<div class="map"><canvas id="map"></canvas><div id="north" class="overlay">N<span>↑</span></div><div class="overlay" id="scale"></div><div id="coords" class="overlay"></div><div id="floating"><button id="plus" title="放大">＋</button><button id="minus" title="缩小">−</button></div></div>
+<div id="legend" class="scale"></div><div id="hint"></div>
+<div id="profileBox" hidden><div class="colhead"><strong>沿线高程剖面</strong><button id="closeCut">清除</button></div><canvas id="profile"></canvas><small id="profileInfo"></small></div>
+</section>
+<aside>
+<div><small>拼接点数</small><div class="big" id="total"></div><div id="extent"></div></div>
+<div><h2>航带</h2><div id="lines"></div><div id="pairTable"></div></div>
+<div><h2>机载定位与惯导</h2><div id="navigation"></div><small id="source"></small></div>
+<div><h2>成果文件</h2><div class="files"><a href="trajectory.out" download>轨迹 OUT</a><a href="trajectory.csv" download>轨迹 CSV</a><a href="height.tif" download>高程</a><a href="intensity.tif" download>强度</a><a href="coverage.tif" download>覆盖</a><a href="density.tif" download>密度</a><a href="summary.json" download>处理记录</a></div></div>
+</aside>
+<section class="meta"><details><summary>数据来源与处理说明</summary><p id="note"></p>
+<p>高程图取每条航带在同一格网内的高程中位数，再对有观测的航带等权平均。空白处缺少观测。强度图使用原始反射强度的平均值。高程和强度以第 1 与第 99 百分位拉伸显示，文件保存实测统计值。高程基准为椭球高，格网包含视场内的多次回波，未作地面分类。</p>
+<p>LAS 按毫米存储，点源编号对应航带，时间字段为 GPS 周秒。保留视场内有效回波，原始强度乘 256 写入 LAS，原始标签写入 User Data。共享格网中，平均绝对扫描角较小的航带为主航带，其余航带的点标记为重叠。接缝指标度量共同格网的带间一致性，绝对精度需要独立地面检查点。</p>
+<p>位置来自机载接收机记录的 RTK 固定解。若存在同期配套本地基站，可用 GPS 双频观测作水平联测。投影和处理依据见各架次记录。未做地方控制点转换或历元归算。项目测量需核对平面基准、天线偏移和独立检查点。</p>
+<p id="filter"></p><pre id="files"></pre></details></section>
+</main>
+<script id="payload" type="application/json">__PAYLOAD__</script>
+<script>
+"use strict";
+const get = id=>document.getElementById(id);
+const raw = JSON.parse(get("payload").textContent);
+const m = raw.info, nav = m.navigation, grid = m.grid;
+const [xmin,ymin,xmax,ymax] = grid.extent, width=xmax-xmin, height=ymax-ymin;
+const fmt = n=>n.toLocaleString("zh-CN");
+const cm = n=>(n*100).toFixed(2);
+const row = (id,label,value)=>{
+  const box=document.createElement("div");
+  box.className="row";
+  const name=document.createElement("span"), count=document.createElement("strong");
+  name.textContent=label; count.textContent=value;
+  box.append(name,count); get(id).append(box);
+  return name;
+};
+const label = n=>String(n).padStart(2,"0");
+function marker(n){
+  const dot=document.createElement("i");
+  dot.className="swatch"; dot.style.backgroundColor=raw.strips[n];
+  return dot;
+}
+get("title").textContent = m.site;
+document.title = m.site+" · 机载激光雷达";
+get("subtitle").textContent = "D-LiDAR2000　"+m.flight+"　/　EPSG "+m.epsg;
+get("total").textContent=fmt(m.cloud.points);
+if(m.cloud.gridded_points!=null)row("extent","标记疑似噪声",fmt(m.cloud.points-m.cloud.gridded_points)+" 点");
+row("extent","有回波面积",(grid.area_m2/10000).toFixed(3)+" ha");
+row("extent","重叠面积",(grid.overlap_m2/10000).toFixed(3)+" ha");
+row("extent","格网边长",grid.resolution_m+" m");
+m.strips.forEach(s=>{
+  const name=row("lines","航带 "+label(s.strip),fmt(s.points)+" 点");
+  name.prepend(marker(s.strip));
+});
+if(m.pairs.length){
+  let rows="<table><thead><tr><th>重叠区</th><th>绝对高差中位数</th><th>P95</th></tr></thead><tbody>";
+  m.pairs.forEach(p=>rows+="<tr><td>"+label(p.a)+" / "+label(p.b)+"</td><td>"+cm(p.median_abs_m)+" cm</td><td>"+cm(p.p95_abs_m)+" cm</td></tr>");
+  get("pairTable").innerHTML=rows+"</tbody></table>";
+} else get("pairTable").textContent="航带间没有共同观测格网";
+row("navigation","GPS 周",nav.gps_week);
+row("navigation","扫描时段固定解",fmt(nav.scan_window_fixed)+" / "+fmt(nav.scan_window_positions));
+row("navigation","载波位移约束",fmt(nav.carrier.steps)+" 组");
+row("navigation","原始惯导采样率",nav.imu_hz+" Hz");
+row("navigation","轨迹记录",fmt(nav.records)+" 条");
+get("source").textContent = nav.source;
+if(nav.imu_scale_correction_ppm) row("navigation","惯导比例因子","本架次六轴联合估计");
+if(nav.base_tie) row("navigation","水平联测",nav.base_tie.applied?fmt(nav.base_tie.epoch_count)+" 个共同历元":"采用机载固定解基准");
+get("note").textContent="载荷 "+m.device+"，半视场角 "+m.fov_half_deg+"°。"+
+  (m.leveling?(m.legs?"各架次独立平差，保留原始解算版本。":"按实测重叠区和惯导轨迹估计相对高程改正，改正模型见处理记录。"):"航带直接按解算坐标合并。");
+if (m.raw_directory) {
+  const a=document.createElement("a");
+  a.href="../"+encodeURIComponent(m.raw_directory)+"/report.html";
+  a.textContent="查看对应原始解算";
+  get("note").after(a);
+}
+if(m.cloud.gridded_points!=null){
+  const rule=m.settings.isolated_echo_rule;
+  get("filter").textContent="在前后各 "+rule.neighbor_records_each_side+" 条记录内，以其他脉冲中原始强度大于 "+rule.native_intensity_max+" 的回波为参照。与全部参照点相比都高或都低超过 "+rule.min_isolation_m+" 米的弱回波，以及同时低于紧邻两点和全部参照点超过该距离的孤立低点，标为疑似噪声。LAS 保留 "+fmt(m.cloud.suspected_low)+" 个低点（类别 7）和 "+fmt(m.cloud.suspected_high)+" 个高点（类别 18）。其余 "+fmt(m.cloud.gridded_points)+" 点参与格网和接缝统计，预览从中抽取。";
+}
+get("files").textContent=m.inputs.map(f=>f.path).join("\n");
+const binary=atob(raw.sample);
+const cloud = new Int32Array(Uint8Array.from(binary,x=>x.charCodeAt(0)).buffer);
+if(raw.layers.difference){
+  const deltaBtn=document.createElement("button");
+  deltaBtn.dataset.mode="difference";deltaBtn.textContent="跨架次高差";
+  document.querySelector('[data-mode="cloud"]').before(deltaBtn);
+}
+const canvas=get("map"), ctx=canvas.getContext("2d",{alpha:false});
+let images={}, mode="height", zoom=1, offsetX=0, offsetY=0, az=-0.45, tilt=0.66;
+let cut=false, line=[], drag=null, W=0, H=0, scale=1, profile=[], pending=false;
+const focusZ=(raw.layers.height.low+raw.layers.height.high)/2;
+const spectrum=raw.colors.map(rgb=>"rgb("+rgb.join(",")+")");
+function rampIndex(z){
+  const l=raw.layers.height;
+  return Math.min(255,Math.max(0,Math.round(255*(z-l.low)/Math.max(l.high-l.low,.001))));
+}
+function fit(){
+  W=canvas.clientWidth; H=canvas.clientHeight;
+  const ratio=Math.min(window.devicePixelRatio||1,2);
+  canvas.width=Math.round(W*ratio);canvas.height=Math.round(H*ratio);
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  render();
+  if(line.length===2) drawProfile();
+}
+function relative(x,y){return [(x-W/2-offsetX)/scale+width/2,(y-H/2-offsetY)/scale+height/2]}
+function screen(p){return [(p[0]-width/2)*scale+W/2+offsetX,(p[1]-height/2)*scale+H/2+offsetY]}
+function render(){
+  pending=false;
+  scale=Math.min((W-44)/width,(H-44)/height)*zoom;
+  ctx.fillStyle="#111f2c";ctx.fillRect(0,0,W,H);
+  const three=mode==="cloud";
+  get("north").hidden=three;
+  get("scale").hidden=three;
+  if(three){
+    const c=Math.cos(az),s=Math.sin(az),a=Math.sin(tilt),b=Math.cos(tilt);
+    const radius=Math.min(4,Math.max(1.3,1.25*scale));
+    for(let k=0;k<cloud.length;k+=5){
+      const x=cloud[k]/1000-width/2,y=cloud[k+1]/1000+height/2,z=cloud[k+2]/1000;
+      const X=(x*c-y*s)*scale+W/2+offsetX, Y=(-(x*s+y*c)*a-(z-focusZ)*b)*scale+H/2+offsetY;
+      if(X<0||X>W||Y<0||Y>H)continue;
+      ctx.fillStyle=spectrum[rampIndex(z)];ctx.fillRect(X,Y,radius,radius);
+    }
+  }else{
+    const im=images[mode];
+    const [x0,y0,x1,y1]=raw.layers[mode].extent || grid.extent;
+    const [x,y]=screen([x0-xmin,ymax-y1]);
+    ctx.imageSmoothingEnabled=zoom<3;
+    if(im && im.complete && im.naturalWidth)ctx.drawImage(im,x,y,(x1-x0)*scale,(y1-y0)*scale);
+    const length=Math.pow(10,Math.floor(Math.log10(130/scale)));
+    const meters=length*([5,2,1].find(k=>k*length*scale<=130)||1);
+    get("scale").style.width=meters*scale+"px";get("scale").textContent=Number(meters.toPrecision(3))+" m";
+    if(line.length){
+      const ends=line.map(screen);
+      ctx.lineWidth=2;ctx.strokeStyle="#fff";ctx.fillStyle="#fff";
+      ctx.beginPath();ctx.moveTo(...ends[0]);
+      if(ends[1])ctx.lineTo(...ends[1]);ctx.stroke();
+      ends.forEach(([x,y],i)=>{
+        ctx.beginPath();ctx.arc(x,y,5,0,2*Math.PI);ctx.fill();
+        ctx.font="bold 14px sans-serif";ctx.fillText(i?"B":"A",x+8,y-7);
+      });
+    }
+  }
+}
+function redraw(){if(!pending){pending=true;requestAnimationFrame(render)}}
+function reset(){
+  zoom=1;offsetX=offsetY=0;az=-.45;tilt=.66;
+  if(mode==="difference"){
+    const [a,b,c,d]=raw.layers.difference.extent;
+    const s=Math.min((W-44)/(c-a),(H-44)/(d-b));
+    zoom=s/Math.min((W-44)/width,(H-44)/height);
+    offsetX=-(a+c-xmin-xmax)*s/2;
+    offsetY=(b+d-ymin-ymax)*s/2;
+  }
+  redraw()
+}
+function zoomAt(factor,x=W/2,y=H/2){
+  const next=Math.max(.5,Math.min(60,zoom*factor));
+  offsetX=(offsetX+W/2-x)*next/zoom+x-W/2;
+  offsetY=(offsetY+H/2-y)*next/zoom+y-H/2;
+  zoom=next;redraw();
+}
+function legend(){
+  const layer=mode==="cloud"?"height":mode;
+  const el=get("legend");el.replaceChildren();
+  if(layer==="difference"){
+    const data=raw.layers.difference;
+    const gradient=document.createElement("span");gradient.className="ramp";
+    gradient.style.background="linear-gradient(90deg,"+data.ramp.map(c=>"rgb("+c.join(",")+")").join(",")+")";
+    const leg=m.legs.map(x=>x.flight.slice(-5));
+    el.append("高差　"+leg[1]+" − "+leg[0]+"　",cm(data.low)+" cm",gradient,"+"+cm(data.high)+" cm");
+  }else if(layer==="strip"){
+    Object.keys(raw.strips).forEach(n=>{
+      const item=document.createElement("span");
+      item.append(marker(n),"航带 "+label(n));el.append(item);
+    });
+  }else{
+    const data=raw.layers[layer];
+    const unit=layer==="height"?" m":layer==="coverage"?" 条":"";
+    const gradient=document.createElement("span");gradient.className="ramp";
+    gradient.style.background=layer==="intensity"?"linear-gradient(90deg,#101214,#fafafa)":
+      "linear-gradient(90deg,"+spectrum.filter((_,i)=>i%17===0).join(",")+")";
+    const val=n=>String(Number(n.toFixed(2)))+unit;
+    el.append(layer==="height"?"椭球高　":layer==="coverage"?"覆盖　":"原始强度　",val(data.low),gradient,val(data.high));
+  }
+  get("hint").textContent=mode==="cloud"?"拖动旋转，Shift 加拖动平移，滚轮缩放。预览抽取 "+fmt(m.preview_points)+" 个实测点，三轴等比例。":
+    cut?"沿需要检查的方向点选剖面起点 A 和终点 B。":
+    mode==="difference"?"蓝色表示后一次飞行测得较低，橙色表示较高。色阶按绝对高差第 95 百分位对称拉伸，文件保留原值。点“画剖面”可查看两次飞行的回波。":"滚轮缩放，拖动平移。选择“画剖面”检查重叠处各条航带的高差。";
+}
+function drawProfile(){
+  get("profileBox").hidden=false;
+  const plot=get("profile"), c=plot.getContext("2d");
+  const w=plot.clientWidth,h=plot.clientHeight;
+  plot.width=w*2;plot.height=h*2;c.scale(2,2);
+  const [[xa,ya],[xb,yb]]=line;
+  const length=Math.hypot(xb-xa,yb-ya), ux=(xb-xa)/length,uy=(yb-ya)/length;
+  const halfWidth=1;
+  profile=[];
+  for(let i=0;i<cloud.length;i+=5){
+    const x=cloud[i]/1000-xa,y=-cloud[i+1]/1000-ya;
+    const t=ux*x+uy*y;
+    if(t>=0&&t<=length&&Math.abs(x*uy-y*ux)<=halfWidth)profile.push([t,cloud[i+2]/1000,cloud[i+4]]);
+  }
+  get("profileInfo").textContent="AB 长 "+length.toFixed(1)+" m，左右各 1 m。剖面使用 "+fmt(profile.length)+" 个预览点，颜色对应右侧航带。";
+  if(!profile.length){c.fillStyle="#465c63";c.fillText("此处无预览点，请重新选取剖面。",30,45);return;}
+  const z=profile.map(v=>v[1]).sort((a,b)=>a-b);
+  const low=z[0]-.05,high=z[z.length-1]+.05;
+  c.font="12px sans-serif";c.textAlign="right";c.fillStyle="#64787e";
+  for(let i=0;i<=4;i++){
+    const y=14+(h-42)*i/4;
+    c.fillText((high-(high-low)*i/4).toFixed(2),65,y+4);
+    c.fillStyle="#e5eceb";c.fillRect(73,y,w-88,1);c.fillStyle="#64787e";
+  }
+  c.textAlign="left";c.fillText("A　0 m",72,h-5);
+  c.textAlign="right";c.fillText(length.toFixed(1)+" m　B",w-13,h-5);
+  profile.forEach(([d,z,s])=>{c.fillStyle=raw.strips[s];c.fillRect(72+d/length*(w-88),13+(high-z)/(high-low)*(h-42),3,3)});
+}
+function clearLine(){
+  line=[];get("profileBox").hidden=true;cut=false;get("cut").setAttribute("aria-pressed","false");
+  canvas.style.cursor="grab";legend();redraw();
+}
+document.querySelectorAll("[data-mode]").forEach(btn=>btn.onclick=()=>{
+  const previous=mode;mode=btn.dataset.mode;
+  document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b===btn)));
+  get("coords").textContent="";get("cut").disabled=mode==="cloud";
+  if(mode==="cloud"||previous==="cloud"||mode==="difference"||previous==="difference"){clearLine();reset()}
+  legend();redraw();
+});
+get("cut").onclick=()=>{
+  if(cut){clearLine();return}
+  clearLine();cut=true;get("cut").setAttribute("aria-pressed","true");canvas.style.cursor="crosshair";legend();
+};
+get("home").onclick=reset;get("closeCut").onclick=clearLine;
+get("plus").onclick=()=>zoomAt(1.35);get("minus").onclick=()=>zoomAt(1/1.35);
+canvas.addEventListener("wheel",e=>{e.preventDefault();zoomAt(Math.exp(-e.deltaY*.0013),e.offsetX,e.offsetY)},{passive:false});
+canvas.onpointerdown=e=>{
+  if(cut){
+    const p=relative(e.offsetX,e.offsetY);
+    if(!line.length || Math.hypot(p[0]-line[0][0],p[1]-line[0][1])>grid.resolution_m) line.push(p);
+    if(line.length===2){cut=false;get("cut").setAttribute("aria-pressed","false");canvas.style.cursor="grab";legend();drawProfile()}
+    redraw();return;
+  }
+  drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId);
+};
+canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};
+canvas.onpointermove=e=>{
+  if(drag){
+    const dx=e.clientX-drag[0],dy=e.clientY-drag[1];
+    if(mode==="cloud"&&!e.shiftKey){az+=dx*.008;tilt=Math.max(-1.56,Math.min(1.56,tilt+dy*.007))}
+    else{offsetX+=dx;offsetY+=dy}
+    drag=[e.clientX,e.clientY];redraw();
+  }
+  if(mode!=="cloud"){
+    const [x,y]=relative(e.offsetX,e.offsetY);
+    get("coords").textContent=x>=0&&y>=0&&x<width&&y<height?"E "+(xmin+x).toFixed(2)+"　N "+(ymax-y).toFixed(2):"";
+  }
+};
+for(const [key,layer] of Object.entries(raw.layers)){
+  const img=new Image();images[key]=img;img.onload=redraw;img.src="data:image/png;base64,"+layer.png;
+}
+window.addEventListener("resize",fit);
+legend(); fit();
+</script></body></html>
