@@ -1,4 +1,5 @@
 """飞马 D-LiDAR2000 的原始记录、授时与架次匹配。"""
+
 from __future__ import annotations
 
 import re
@@ -15,9 +16,7 @@ import numpy as np
 GPS_EPOCH = date(1980, 1, 6)
 WEEK = 604800
 UTC_OFFSET = 18  # GPS - UTC，适用于本机 2017 年以来至 2026 年的航测
-LASER_NAME = re.compile(
-    r"(?P<flight>\d{8}-\d{6}_\d{5})_Lidar2000_(?P<strip>\d+)(?:_(?P<part>\d+))?\.lvx$", re.I
-)
+LASER_NAME = re.compile(r"(?P<flight>\d{8}-\d{6}_\d{5})_Lidar2000_(?P<strip>\d+)(?:_(?P<part>\d+))?\.lvx$", re.I)
 PACKET_START = re.compile(re.escape(b"\xaa\x44\x12\x1c"))
 IMR_TYPE = np.dtype([("time", "<f8"), ("gyro", "<i4", 3), ("acc", "<i4", 3)])
 POS_PAYLOAD = struct.Struct("<IIdddfIfff")
@@ -65,8 +64,15 @@ class Positions:
     bad_crc: int
 
     def selection(self, mask):
-        return Positions(self.week[mask], self.time[mask], self.quality[mask], self.llh[mask],
-                         self.sd[mask], self.satellites[mask], self.bad_crc)
+        return Positions(
+            self.week[mask],
+            self.time[mask],
+            self.quality[mask],
+            self.llh[mask],
+            self.sd[mask],
+            self.satellites[mask],
+            self.bad_crc,
+        )
 
 
 def gnss_packets(path, allowed, counts):
@@ -84,12 +90,12 @@ def gnss_packets(path, allowed, counts):
         if end + 4 > len(data):
             counts["truncated"] += 1
             continue
-        crc = zlib.crc32(data[i:end], 0xffffffff) ^ 0xffffffff
+        crc = zlib.crc32(data[i:end], 0xFFFFFFFF) ^ 0xFFFFFFFF
         if crc != struct.unpack_from("<I", data, end)[0]:
             counts["bad_crc"] += 1
             continue
         counts[msg] += 1
-        yield msg, week, ms, data[i+28:end]
+        yield msg, week, ms, data[i + 28 : end]
 
 
 def read_positions(path):
@@ -112,8 +118,15 @@ def read_positions(path):
         raise ValueError(f"{path.name} 有无效坐标或标准差")
     _, first = np.unique(rows[:, 0] * WEEK + rows[:, 1], return_index=True)
     rows = rows[first]
-    return Positions(rows[:, 0].astype(int), rows[:, 1], rows[:, 2].astype(int), rows[:, 3:6],
-                     rows[:, 6:9], rows[:, 9].astype(int), counts["bad_crc"])
+    return Positions(
+        rows[:, 0].astype(int),
+        rows[:, 1],
+        rows[:, 2].astype(int),
+        rows[:, 3:6],
+        rows[:, 6:9],
+        rows[:, 9].astype(int),
+        counts["bad_crc"],
+    )
 
 
 def read_imu(path):
@@ -121,9 +134,7 @@ def read_imu(path):
         header = f.read(512)
         if len(header) != 512 or header[:9] != b"$IMURAW\x00\x00":
             raise ValueError(f"{path.name} 不是小端 IMR")
-        _, gyro_increment, acc_increment, rate, sg, sa, clock, _, shift = struct.unpack_from(
-            "<d2i3d2id", header, 9
-        )
+        _, gyro_increment, acc_increment, rate, sg, sa, clock, _, shift = struct.unpack_from("<d2i3d2id", header, 9)
         if not (rate > 0 and sg > 0 and sa > 0 and clock == 2 and gyro_increment == acc_increment == 1):
             raise ValueError("本版支持 GPS 周秒、角增量和速度增量型 D-LiDAR2000 IMR")
         if (path.stat().st_size - 512) % IMR_TYPE.itemsize:
@@ -133,7 +144,7 @@ def read_imu(path):
     if len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) <= 0):
         raise ValueError(f"{path.name} 有时间倒跳或记录不足，请按连续时段分段处理")
     # 厂家机体坐标 X右 Y前 Z上，机体至 IMU 绕 Z 轴 -90°。下游采用前右下。
-    axis = np.array([-1., 1., -1.])
+    axis = np.array([-1.0, 1.0, -1.0])
     return Imu(t, np.deg2rad(a["gyro"] * sg) * axis, a["acc"] * sa * axis, rate)
 
 
@@ -152,8 +163,14 @@ def lvx_time(packet):
 def lvx_info(path):
     with path.open("rb") as f:
         h = f.read(LVX_HEADER)
-        if (len(h) != LVX_HEADER or h[:10] != b"livox_tech" or h[16:18] != b"\x01\x01" or h[28] != 1
-                or h[61] != 0 or h[62] != 7):
+        if (
+            len(h) != LVX_HEADER
+            or h[:10] != b"livox_tech"
+            or h[16:18] != b"\x01\x01"
+            or h[28] != 1
+            or h[61] != 0
+            or h[62] != 7
+        ):
             raise ValueError(f"{path.name} 的 LVX 设备或版本不匹配")
         serial = h[29:45].split(b"\0", 1)[0].decode("ascii")
         f.seek(24, 1)
@@ -180,8 +197,8 @@ def list_files(root):
 def _byte_compare(left, right, size, mtime_left, mtime_right):
     # The stat values are part of the cache key. Compare file contents, not just names.
     with left.open("rb") as a, right.open("rb") as b:
-        for _ in range(0, size, 4*1024*1024):
-            if a.read(4*1024*1024) != b.read(4*1024*1024):
+        for _ in range(0, size, 4 * 1024 * 1024):
+            if a.read(4 * 1024 * 1024) != b.read(4 * 1024 * 1024):
                 return False
         return a.tell() == b.tell() == size
 
@@ -206,10 +223,12 @@ def unique_pos(candidates, nearby):
     # reference files for the same rover remain ambiguous.
     for path in sorted(candidates, key=lambda p: (station_for(p) is None, nearby not in p.parents, len(p.parts), p)):
         base = station_for(path)
-        if not any(same_record(path, prev) and
-                   same_record(path.with_suffix(".fmcompb"), prev.with_suffix(".fmcompb")) and
-                   (base is None or (station_for(prev) is not None and same_record(base, station_for(prev))))
-                   for prev in unique):
+        if not any(
+            same_record(path, prev)
+            and same_record(path.with_suffix(".fmcompb"), prev.with_suffix(".fmcompb"))
+            and (base is None or (station_for(prev) is not None and same_record(base, station_for(prev))))
+            for prev in unique
+        ):
             unique.append(path)
     return unique
 
@@ -217,36 +236,43 @@ def unique_pos(candidates, nearby):
 # A local installation can provide independently verified flight heights.
 # The public application carries no preselected flights.
 from runtime_portable import PROFILE
-CONFIRMED_80=frozenset(PROFILE.get('confirmed',[]))
-EXCLUDED_FLIGHTS=frozenset(PROFILE.get('excluded',[]))
+
+CONFIRMED_80 = frozenset(PROFILE.get('confirmed', []))
+EXCLUDED_FLIGHTS = frozenset(PROFILE.get('excluded', []))
 ALTITUDE = re.compile(r'(?<![\d.])([1-9]\d{1,2})(?:\.0+)?\s*(?:米|[mM](?![a-zA-Z0-9]))')
+
 
 def nominal_height(file):
     # The closest labelled directory describes the sensor record. Never use a file stem or date as height.
     for folder in Path(file).parents:
-        labels={int(v) for v in ALTITUDE.findall(folder.name)}
+        labels = {int(v) for v in ALTITUDE.findall(folder.name)}
         if labels:
             return labels
     return set()
+
 
 def accepts_80(name, files):
     if name in EXCLUDED_FLIGHTS:
         return False
     if name in CONFIRMED_80:
         return True
-    labels=set()
+    labels = set()
     for f in files:
-        if Path(f).suffix.lower() in {'.lvx','.fmnav','.imr'}:
+        if Path(f).suffix.lower() in {'.lvx', '.fmnav', '.imr'}:
             labels.update(nominal_height(f))
-    return labels=={80}
+    return labels == {80}
+
 
 def result_is_80(meta):
-    return accepts_80(meta.get('flight',''), (a['path'] for a in meta.get('inputs',[])))
+    return accepts_80(meta.get('flight', ''), (a['path'] for a in meta.get('inputs', [])))
+
 
 def discover(root, selected=None, skipped=None):
     omitted = [] if skipped is None else skipped
+
     def omit(name):
         omitted.append(dict(flight=name, reason="仅处理 80 米激光雷达。该架次未确认是 80 米任务。"))
+
     files = list_files(root)
     groups = defaultdict(list)
     for path in sorted(files[".lvx"]):
@@ -262,7 +288,7 @@ def discover(root, selected=None, skipped=None):
     sensors = {}
     issues = []
     if not groups:
-        return {}, ([k["flight"]+" "+k["reason"] for k in omitted] if skipped is None else [])
+        return {}, ([k["flight"] + " " + k["reason"] for k in omitted] if skipped is None else [])
     for path in files[".fmnav"]:
         companion = path.with_suffix(".fmcompb")
         if not companion.is_file():
@@ -306,12 +332,22 @@ def discover(root, selected=None, skipped=None):
             if not accepts_80(name, [path, matches[0], *(q for values in strips.values() for q in values)]):
                 omit(name)
                 continue
-            result[name] = Flight(name, dict(strips), first, previous, week, serial, matches[0], path,
-                                  path.with_suffix(".fmcompb"), station_for(path))
+            result[name] = Flight(
+                name,
+                dict(strips),
+                first,
+                previous,
+                week,
+                serial,
+                matches[0],
+                path,
+                path.with_suffix(".fmcompb"),
+                station_for(path),
+            )
         except (ValueError, OSError, struct.error) as exc:
             issues.append(f"{name} {exc}")
     if skipped is None:
-        issues.extend(k["flight"]+" "+k["reason"] for k in omitted)
+        issues.extend(k["flight"] + " " + k["reason"] for k in omitted)
     return result, issues
 
 

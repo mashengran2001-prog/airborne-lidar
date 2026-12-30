@@ -1,4 +1,5 @@
 """航带拼接、同格重叠检查与实测栅格。"""
+
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
@@ -14,13 +15,13 @@ from adjustment import _common, correction_mm, fit
 
 def grid_key(x, y, offsets, cell_mm):
     # Avoid converting northings around 4 700 000 m to float32.
-    col = (x.astype("i8") + round(offsets[0]*1000)) // cell_mm
-    row = (y.astype("i8") + round(offsets[1]*1000)) // cell_mm
-    return (row << 32) | (col & 0xffffffff)
+    col = (x.astype("i8") + round(offsets[0] * 1000)) // cell_mm
+    row = (y.astype("i8") + round(offsets[1] * 1000)) // cell_mm
+    return (row << 32) | (col & 0xFFFFFFFF)
 
 
 def columns(key):
-    return (key & 0xffffffff).astype("i4").astype("i8")
+    return (key & 0xFFFFFFFF).astype("i4").astype("i8")
 
 
 def rows(key):
@@ -41,8 +42,13 @@ class Strip:
     adjustment: dict | None = None
 
 
-NOISE_RULE = dict(neighbor_records_each_side=60, native_intensity_max=3, min_isolation_m=10.0,
-                  reference="other_pulses_above_weak_intensity", check_isolated_low=True)
+NOISE_RULE = dict(
+    neighbor_records_each_side=60,
+    native_intensity_max=3,
+    min_isolation_m=10.0,
+    reference="other_pulses_above_weak_intensity",
+    check_isolated_low=True,
+)
 
 
 def isolated_echoes(pts):
@@ -57,17 +63,17 @@ def isolated_echoes(pts):
     candidate = pts["intensity"] <= max_intensity
     # A strong, isolated low spike can occur in single-return mode as well.
     z = pts["Z"]
-    for first in range(1, len(z)-1, 1000000):
-        end = min(first+1000000, len(z)-1)
+    for first in range(1, len(z) - 1, 1000000):
+        end = min(first + 1000000, len(z) - 1)
         below = z[first:end].astype("i8") + int(limit)
-        candidate[first:end] |= below < np.minimum(z[first-1:end-1], z[first+1:end+1])
+        candidate[first:end] |= below < np.minimum(z[first - 1 : end - 1], z[first + 1 : end + 1])
     candidates = np.flatnonzero(candidate)
     del candidate
     indices, codes = [], []
-    span = np.arange(-radius, radius+1)
+    span = np.arange(-radius, radius + 1)
     for start in range(0, len(candidates), 8192):
-        ii = candidates[start:start+8192]
-        nn = (ii[:, None] + span).clip(0, len(pts)-1)
+        ii = candidates[start : start + 8192]
+        nn = (ii[:, None] + span).clip(0, len(pts) - 1)
         independent = pts["gps_time"][nn] != pts["gps_time"][ii, None]
         independent &= pts["intensity"][nn] > max_intensity
         dz = pts["Z"][ii, None].astype("i8") - pts["Z"][nn]
@@ -86,8 +92,9 @@ def isolated_echoes(pts):
 def summarize(path, strip, cell_mm, classified=False):
     with laspy.open(path) as reader:
         hdr = reader.header
-    pts = np.memmap(path, dtype=hdr.point_format.dtype(), mode="r",
-                    offset=hdr.offset_to_point_data, shape=(hdr.point_count,))
+    pts = np.memmap(
+        path, dtype=hdr.point_format.dtype(), mode="r", offset=hdr.offset_to_point_data, shape=(hdr.point_count,)
+    )
     keys = grid_key(pts["X"], pts["Y"], hdr.offsets, cell_mm)
     idx = np.lexsort((pts["Z"], keys))
     if classified:
@@ -106,15 +113,15 @@ def summarize(path, strip, cell_mm, classified=False):
     if not len(idx):
         raise ValueError(f"航带 {strip} 无可用的格网回波")
     sorted_keys = keys[idx]
-    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1])+1]
+    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
     counts = np.diff(np.r_[starts, len(idx)])
     unique = sorted_keys[starts]
     del keys, sorted_keys
-    lo = pts["Z"][idx[starts + (counts-1)//2]].astype("f8")
-    hi = pts["Z"][idx[starts + counts//2]]
-    height = (lo+hi)*.0005 + hdr.offsets[2]
-    intensity = np.add.reduceat(pts["intensity"][idx], starts, dtype=np.uint64) / 256.
-    angle = np.add.reduceat(np.abs(pts["scan_angle"][idx]), starts, dtype=np.int64)/counts*.006
+    lo = pts["Z"][idx[starts + (counts - 1) // 2]].astype("f8")
+    hi = pts["Z"][idx[starts + counts // 2]]
+    height = (lo + hi) * 0.0005 + hdr.offsets[2]
+    intensity = np.add.reduceat(pts["intensity"][idx], starts, dtype=np.uint64) / 256.0
+    angle = np.add.reduceat(np.abs(pts["scan_angle"][idx]), starts, dtype=np.int64) / counts * 0.006
     return Strip(strip, path, unique, height, intensity, counts, angle, noise_idx, noise_class)
 
 
@@ -129,10 +136,17 @@ def overlaps(strips):
         d = b.height[j] - a.height[i]
         median = np.median(d)
         absolute = np.abs(d)
-        pairs.append(dict(a=a.number, b=b.number, cells=len(i), median_m=float(median),
-                          mad_m=float(np.median(np.abs(d - median))),
-                          median_abs_m=float(np.median(absolute)),
-                          p95_abs_m=float(np.percentile(absolute, 95))))
+        pairs.append(
+            dict(
+                a=a.number,
+                b=b.number,
+                cells=len(i),
+                median_m=float(median),
+                mad_m=float(np.median(np.abs(d - median))),
+                median_abs_m=float(np.median(absolute)),
+                p95_abs_m=float(np.percentile(absolute, 95)),
+            )
+        )
     return pairs
 
 
@@ -147,10 +161,10 @@ def level(strips, geometry, cell_mm, sigma):
             continue
         s.adjustment = model
         delta = correction_mm(s.key, cell_mm, model)
-        model["shift_mm_min_p05_median_p95_max"] = np.percentile(delta, [0,5,50,95,100]).tolist()
+        model["shift_mm_min_p05_median_p95_max"] = np.percentile(delta, [0, 5, 50, 95, 100]).tolist()
         model["mean_shift_mm"] = float(delta.mean())
         model["cells"] = len(delta)
-        s.height = s.height + delta*.001
+        s.height = s.height + delta * 0.001
     return result
 
 
@@ -166,16 +180,17 @@ class Grid:
         # Grids, display buffers and temporary numerical arrays share the same RAM.
         if os.name == "nt":
             import ctypes
+
             buffer = (ctypes.c_uint64 * 8)()
             buffer[0] = ctypes.sizeof(buffer)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(buffer)):
                 available = int(buffer[2])
-                if 48*height*width > available:
+                if 48 * height * width > available:
                     raise ValueError(f"{width} × {height} 格网超出当前可用内存，请增大格网边长")
         self.shape = height, width
-        self.x0 = self.left*self.cell
-        self.y1 = (self.top+1)*self.cell
-        self.extent = [self.x0, self.y1-height*self.cell, self.x0+width*self.cell, self.y1]
+        self.x0 = self.left * self.cell
+        self.y1 = (self.top + 1) * self.cell
+        self.extent = [self.x0, self.y1 - height * self.cell, self.x0 + width * self.cell, self.y1]
         self.transform = from_origin(self.x0, self.y1, self.cell, self.cell)
         self.owner = np.zeros(self.shape, "u2")
         self.count = np.zeros(self.shape, "u4")
@@ -200,7 +215,7 @@ class Grid:
         self.intensity[~self.valid] = np.nan
 
     def ij(self, keys):
-        return self.top-rows(keys), columns(keys)-self.left
+        return self.top - rows(keys), columns(keys) - self.left
 
     def export(self, folder, crs):
         density = self.count.astype("f4") / self.cell**2
@@ -212,23 +227,40 @@ class Grid:
             ("coverage", self.coverage, "Number of contributing strips", 0),
         ]
         for name, data, label, nodata in products:
-            with rasterio.open(folder/(name+".tif"), "w", driver="GTiff", height=data.shape[0],
-                               width=data.shape[1], count=1, dtype=data.dtype, nodata=nodata,
-                               crs=crs, transform=self.transform, tiled=True, compress="deflate",
-                               predictor=3 if data.dtype.kind == "f" else 2, BIGTIFF="IF_SAFER") as dst:
+            with rasterio.open(
+                folder / (name + ".tif"),
+                "w",
+                driver="GTiff",
+                height=data.shape[0],
+                width=data.shape[1],
+                count=1,
+                dtype=data.dtype,
+                nodata=nodata,
+                crs=crs,
+                transform=self.transform,
+                tiled=True,
+                compress="deflate",
+                predictor=3 if data.dtype.kind == "f" else 2,
+                BIGTIFF="IF_SAFER",
+            ) as dst:
                 dst.write(data, 1)
                 dst.set_band_description(1, label)
-        return dict(shape=list(self.shape), extent=self.extent, resolution_m=self.cell,
-                    occupied_cells=int(self.valid.sum()), area_m2=float(self.valid.sum()*self.cell**2),
-                    overlap_m2=float(np.count_nonzero(self.coverage > 1)*self.cell**2),
-                    total_returns=int(self.count.sum()))
+        return dict(
+            shape=list(self.shape),
+            extent=self.extent,
+            resolution_m=self.cell,
+            occupied_cells=int(self.valid.sum()),
+            area_m2=float(self.valid.sum() * self.cell**2),
+            overlap_m2=float(np.count_nonzero(self.coverage > 1) * self.cell**2),
+            total_returns=int(self.count.sum()),
+        )
 
 
 def merge(strips, grid, path, header, progress):
     samples = []
     marked = 0
     target = 180000
-    stride = max(1, int(grid.count.sum())//target)
+    stride = max(1, int(grid.count.sum()) // target)
     with laspy.open(path, mode="w", header=header) as dst:
         for strip in strips:
             mode = "按实测格网实施相对高程平差" if strip.adjustment else "保留解算高程"
@@ -236,7 +268,7 @@ def merge(strips, grid, path, header, progress):
             offset = 0
             with laspy.open(strip.path) as reader:
                 for rec in reader.chunk_iterator(750000):
-                    a, b = np.searchsorted(strip.noise_idx, [offset, offset+len(rec)])
+                    a, b = np.searchsorted(strip.noise_idx, [offset, offset + len(rec)])
                     if a < b:
                         rec.classification[strip.noise_idx[a:b] - offset] = strip.noise_class[a:b]
                         include = rec.classification == 1
@@ -255,10 +287,13 @@ def merge(strips, grid, path, header, progress):
                         else:
                             rec.array["Z"] += delta
                     dst.write_points(rec)
-                    sample = rec[(-offset) % stride::stride]
+                    sample = rec[(-offset) % stride :: stride]
                     sample = sample[sample.classification == 1]
-                    samples.append(np.column_stack([sample.x, sample.y, sample.z,
-                                                    sample.intensity/256., sample.point_source_id]))
+                    samples.append(
+                        np.column_stack(
+                            [sample.x, sample.y, sample.z, sample.intensity / 256.0, sample.point_source_id]
+                        )
+                    )
                     offset += len(rec)
     return np.vstack(samples), marked
 
@@ -268,12 +303,12 @@ def verify_output(folder, strips, grid, epsg):
     ids = np.zeros(65536, dtype="i8")
     overlap_count = 0
     classes = np.zeros(256, dtype="i8")
-    with laspy.open(folder/"mosaic.las") as reader:
+    with laspy.open(folder / "mosaic.las") as reader:
         h = reader.header
         if h.parse_crs().to_epsg() != epsg or h.point_format.id != 6:
             raise RuntimeError("LAS 投影或点格式与任务不符")
-        expected_bytes = h.offset_to_point_data + h.point_count*h.point_format.size
-        if (folder/"mosaic.las").stat().st_size != expected_bytes:
+        expected_bytes = h.offset_to_point_data + h.point_count * h.point_format.size
+        if (folder / "mosaic.las").stat().st_size != expected_bytes:
             raise RuntimeError("LAS 长度与文件头不符")
         for rec in reader.chunk_iterator(1000000):
             ids += np.bincount(rec.point_source_id, minlength=65536)
@@ -287,11 +322,11 @@ def verify_output(folder, strips, grid, epsg):
     for code in (7, 18):
         if classes[code] != sum(int((s.noise_class == code).sum()) for s in strips):
             raise RuntimeError("LAS 疑似噪声分类回读不一致")
-    noise = int(classes[7]+classes[18])
-    if ids.sum() != n or n != int(grid.count.sum())+noise or classes[1] != grid.count.sum():
+    noise = int(classes[7] + classes[18])
+    if ids.sum() != n or n != int(grid.count.sum()) + noise or classes[1] != grid.count.sum():
         raise RuntimeError("源航带、拼接点云和栅格的回波数不一致")
     for layer in ("height", "intensity", "coverage", "density"):
-        with rasterio.open(folder/(layer+".tif")) as ds:
+        with rasterio.open(folder / (layer + ".tif")) as ds:
             if ds.crs.to_epsg() != epsg or ds.shape != grid.shape or ds.transform != grid.transform:
                 raise RuntimeError(f"{layer} 的地理参考不一致")
             if layer == "height" and not np.array_equal(ds.read(1), grid.height, equal_nan=True):
@@ -303,7 +338,12 @@ def verify_output(folder, strips, grid, epsg):
                 count = np.rint(cells.astype("f8") * grid.cell**2)
                 if not np.array_equal(count[grid.valid], grid.count[grid.valid]):
                     raise RuntimeError("密度栅格回读点数不一致")
-    return {"points": n, "bounds_xyz": limits, "overlap_flags": overlap_count,
-            "suspected_low": int(classes[7]), "suspected_high": int(classes[18]),
-            "gridded_points": int(classes[1]),
-            "strip_counts": {str(s.number): int(ids[s.number]) for s in strips}}
+    return {
+        "points": n,
+        "bounds_xyz": limits,
+        "overlap_flags": overlap_count,
+        "suspected_low": int(classes[7]),
+        "suspected_high": int(classes[18]),
+        "gridded_points": int(classes[1]),
+        "strip_counts": {str(s.number): int(ids[s.number]) for s in strips},
+    }

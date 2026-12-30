@@ -1,175 +1,287 @@
 """LAS 1.2 point format 3 for the installed SmartPointCloud import workflow."""
+
 from pathlib import Path
-import csv,hashlib,os,uuid
+import csv, hashlib, os, uuid
 from contextlib import ExitStack
 import laspy
 import numpy as np
 import pyproj
-from field_sources import HOME,clock,load,save_json,stamp
+from field_sources import HOME, clock, load, save_json, stamp
 from field_cloud import ZONE
 from field_build import valid
-BASE=HOME/'SmartPointCloud'
-N=850000
-COPY=('X','Y','Z','intensity','user_data','point_source_id','gps_time','red','green','blue')
+
+BASE = HOME / 'SmartPointCloud'
+N = 850000
+COPY = ('X', 'Y', 'Z', 'intensity', 'user_data', 'point_source_id', 'gps_time', 'red', 'green', 'blue')
+
+
 def compatible(src):
-    h=laspy.LasHeader(version='1.2',point_format=3)
-    h.scales=src.scales.copy();h.offsets=src.offsets.copy()
-    h.system_identifier='Airborne LiDAR'
-    h.generating_software='Local ALS LAS12'
-    h.global_encoding.value=src.global_encoding.value&1
-    h.add_crs(pyproj.CRS.from_epsg(4547),keep_compatibility=True)
-    if h.point_format.size!=34:raise ValueError('点格式 3 应为 34 字节')
+    h = laspy.LasHeader(version='1.2', point_format=3)
+    h.scales = src.scales.copy()
+    h.offsets = src.offsets.copy()
+    h.system_identifier = 'Airborne LiDAR'
+    h.generating_software = 'Local ALS LAS12'
+    h.global_encoding.value = src.global_encoding.value & 1
+    h.add_crs(pyproj.CRS.from_epsg(4547), keep_compatibility=True)
+    if h.point_format.size != 34:
+        raise ValueError('点格式 3 应为 34 字节')
     return h
-def pack(a,fmt):
-    bf=a['bit_fields'];cf=a['classification_flags']
-    ret=bf&15;cnt=bf>>4
-    if np.any((ret<1)|(ret>cnt)|(cnt>5)|(a['classification']>31)|((cf&56)!=0)):
+
+
+def pack(a, fmt):
+    bf = a['bit_fields']
+    cf = a['classification_flags']
+    ret = bf & 15
+    cnt = bf >> 4
+    if np.any((ret < 1) | (ret > cnt) | (cnt > 5) | (a['classification'] > 31) | ((cf & 56) != 0)):
         raise ValueError('该输入的回波、分类或扫描通道超出当前兼容格式。请使用主文件。')
-    ang=np.rint(a['scan_angle'].astype('f8')*.006)
-    if np.any(np.abs(ang)>90):raise ValueError('超出 LAS 1.2 扫描角范围')
-    b=np.empty(len(a),fmt.dtype())
-    for k in COPY:b[k]=a[k]
-    b['bit_fields']=ret|(cnt<<3)|(cf&192)
-    b['raw_classification']=a['classification']|((cf&7)<<5)
-    b['scan_angle_rank']=ang.astype('i1')
+    ang = np.rint(a['scan_angle'].astype('f8') * 0.006)
+    if np.any(np.abs(ang) > 90):
+        raise ValueError('超出 LAS 1.2 扫描角范围')
+    b = np.empty(len(a), fmt.dtype())
+    for k in COPY:
+        b[k] = a[k]
+    b['bit_fields'] = ret | (cnt << 3) | (cf & 192)
+    b['raw_classification'] = a['classification'] | ((cf & 7) << 5)
+    b['scan_angle_rank'] = ang.astype('i1')
     return b
-def sample(a,h):
-    if not ZONE:return np.zeros(len(a),dtype=bool)
-    x0,y0,x1,y1=[int(round((n-h.offsets[j%2])/h.scales[j%2])) for j,n in enumerate(ZONE)]
-    return (a['X']>=x0)&(a['X']<x1)&(a['Y']>=y0)&(a['Y']<y1)
+
+
+def sample(a, h):
+    if not ZONE:
+        return np.zeros(len(a), dtype=bool)
+    x0, y0, x1, y1 = [int(round((n - h.offsets[j % 2]) / h.scales[j % 2])) for j, n in enumerate(ZONE)]
+    return (a['X'] >= x0) & (a['X'] < x1) & (a['Y'] >= y0) & (a['Y'] < y1)
+
+
 def old(path):
     try:
-        a=load(path/'smartpoint.json')
-        root=BASE/a['name']
-        if root.parent!=BASE or load(root/'check.json')!=a:return None
-        if a.get('delivery')!='strips-v1' or a['state']!='passed' or a['source']!=stamp([path/'classified.las',path/'summary.json',path/'verification.json']):return None
-        if not all((root/k).stat().st_size==v['bytes'] for k,v in a['files'].items()):return None
+        a = load(path / 'smartpoint.json')
+        root = BASE / a['name']
+        if root.parent != BASE or load(root / 'check.json') != a:
+            return None
+        if (
+            a.get('delivery') != 'strips-v1'
+            or a['state'] != 'passed'
+            or a['source'] != stamp([path / 'classified.las', path / 'summary.json', path / 'verification.json'])
+        ):
+            return None
+        if not all((root / k).stat().st_size == v['bytes'] for k, v in a['files'].items()):
+            return None
         return a
-    except (OSError,ValueError,KeyError,TypeError):return None
-def stream(stack,p,n,h):
-    with laspy.open(p)as src:
-        x=src.header
-        if (str(x.version)!='1.2' or x.point_format.id!=3 or x.point_format.size!=34 or x.point_count!=n or
-            x.parse_crs().to_epsg()!=4547 or not np.array_equal(x.scales,h.scales) or
-            not np.array_equal(x.offsets,h.offsets) or x.global_encoding.value!=h.global_encoding.value or
-            p.stat().st_size!=x.offset_to_point_data+34*n or int(x.number_of_points_by_return.sum())!=n):
-            raise ValueError('LAS 1.2 文件头或范围不正确 '+str(p))
-        fp=stack.enter_context(p.open('rb'));fp.seek(x.offset_to_point_data)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def stream(stack, p, n, h):
+    with laspy.open(p) as src:
+        x = src.header
+        if (
+            str(x.version) != '1.2'
+            or x.point_format.id != 3
+            or x.point_format.size != 34
+            or x.point_count != n
+            or x.parse_crs().to_epsg() != 4547
+            or not np.array_equal(x.scales, h.scales)
+            or not np.array_equal(x.offsets, h.offsets)
+            or x.global_encoding.value != h.global_encoding.value
+            or p.stat().st_size != x.offset_to_point_data + 34 * n
+            or int(x.number_of_points_by_return.sum()) != n
+        ):
+            raise ValueError('LAS 1.2 文件头或范围不正确 ' + str(p))
+        fp = stack.enter_context(p.open('rb'))
+        fp.seek(x.offset_to_point_data)
         return fp
-def verify_source(a,b):
+
+
+def verify_source(a, b):
     for k in COPY:
-        if not np.array_equal(a[k],b[k]):raise ValueError('兼容副本改变了 '+k)
-    if (not np.array_equal(b['bit_fields']&7,a['bit_fields']&15) or
-        not np.array_equal((b['bit_fields']>>3)&7,a['bit_fields']>>4) or
-        not np.array_equal(b['bit_fields']&192,a['classification_flags']&192) or
-        not np.array_equal(b['raw_classification']&31,a['classification']) or
-        not np.array_equal(b['raw_classification']>>5,a['classification_flags']&7) or
-        np.any(np.abs(b['scan_angle_rank'].astype('i4')*1000-a['scan_angle'].astype('i4')*6)>500)):
+        if not np.array_equal(a[k], b[k]):
+            raise ValueError('兼容副本改变了 ' + k)
+    if (
+        not np.array_equal(b['bit_fields'] & 7, a['bit_fields'] & 15)
+        or not np.array_equal((b['bit_fields'] >> 3) & 7, a['bit_fields'] >> 4)
+        or not np.array_equal(b['bit_fields'] & 192, a['classification_flags'] & 192)
+        or not np.array_equal(b['raw_classification'] & 31, a['classification'])
+        or not np.array_equal(b['raw_classification'] >> 5, a['classification_flags'] & 7)
+        or np.any(np.abs(b['scan_angle_rank'].astype('i4') * 1000 - a['scan_angle'].astype('i4') * 6) > 500)
+    ):
         raise ValueError('回读的分类、回波编号、标志或整度扫描角不一致')
-MAX_RECORDS=30000000
-def pieces(rows,limit=MAX_RECORDS):
+
+
+MAX_RECORDS = 30000000
+
+
+def pieces(rows, limit=MAX_RECORDS):
     # A typical historical Feima LAS holds about 23 million points.
     for row in rows:
-        left=int(row['clean']);j=1
-        stem='strips/'+row['flight']+'_Lidar2000_'+str(row['original_strip']).zfill(4)
-        while left>0:
-            n=min(left,limit)
-            suffix='_part%02d'%j if int(row['clean'])>limit else ''
-            yield stem+suffix+'.las',dict(row,clean=n)
-            left-=n;j+=1
+        left = int(row['clean'])
+        j = 1
+        stem = 'strips/' + row['flight'] + '_Lidar2000_' + str(row['original_strip']).zfill(4)
+        while left > 0:
+            n = min(left, limit)
+            suffix = '_part%02d' % j if int(row['clean']) > limit else ''
+            yield stem + suffix + '.las', dict(row, clean=n)
+            left -= n
+            j += 1
 
-def instructions(day,master,detail,nstrips):
-    note=''+day+'   ·   80 米激光雷达   ·   智点云导入说明\n\n'
-    if detail:note+='先看试验区，在“导入LAS”或“添加点云数据”中单选 '+detail+'。\n'
-    note+='查看整期，在 strips 文件夹中一次选中全部 '+str(nstrips)+' 个 LAS。'
-    if detail:note+='小样已经包含在分带数据里，请勿重复添加。'
-    note+='\n同日分带已经过平差、去重、分类及颜色处理，合起来与整幅主点云逐点对应。请按日期分开加载。\n'
-    note+='投影为 CGCS2000 三度带中央经线 114°E（EPSG 4547）。坐标单位米，椭球高。GPS 时间为周秒。\n'
-    note+='LAS 1.2 点格式 3 保留坐标、强度、颜色、分类、回波、航带号与时间。扫描角取整度。离地高及色源字段在 LAS 1.4 主文件保留。\n'
-    note+='主文件 '+str(master)+'\n'
+
+def instructions(day, master, detail, nstrips):
+    note = '' + day + '   ·   80 米激光雷达   ·   智点云导入说明\n\n'
+    if detail:
+        note += '先看试验区，在“导入LAS”或“添加点云数据”中单选 ' + detail + '。\n'
+    note += '查看整期，在 strips 文件夹中一次选中全部 ' + str(nstrips) + ' 个 LAS。'
+    if detail:
+        note += '小样已经包含在分带数据里，请勿重复添加。'
+    note += '\n同日分带已经过平差、去重、分类及颜色处理，合起来与整幅主点云逐点对应。请按日期分开加载。\n'
+    note += '投影为 CGCS2000 三度带中央经线 114°E（EPSG 4547）。坐标单位米，椭球高。GPS 时间为周秒。\n'
+    note += 'LAS 1.2 点格式 3 保留坐标、强度、颜色、分类、回波、航带号与时间。扫描角取整度。离地高及色源字段在 LAS 1.4 主文件保留。\n'
+    note += '主文件 ' + str(master) + '\n'
     return note
-def export(path,log=print):
-    path=Path(path);prev=old(path)
-    if prev:return prev
-    if not valid(path):raise ValueError('请先核验按日主文件')
-    m=load(path/'summary.json');day=m['date']
-    tag=day+'_80m';root=BASE/tag
+
+
+def export(path, log=print):
+    path = Path(path)
+    prev = old(path)
+    if prev:
+        return prev
+    if not valid(path):
+        raise ValueError('请先核验按日主文件')
+    m = load(path / 'summary.json')
+    day = m['date']
+    tag = day + '_80m'
+    root = BASE / tag
     BASE.mkdir(exist_ok=True)
     if root.exists():
-        tag=tag+'_'+path.name.split('_')[-1];root=BASE/tag
-        if root.exists():tag+='_'+uuid.uuid4().hex[:6];root=BASE/tag
+        tag = tag + '_' + path.name.split('_')[-1]
+        root = BASE / tag
+        if root.exists():
+            tag += '_' + uuid.uuid4().hex[:6]
+            root = BASE / tag
     from survey import result_is_80
-    if not all(result_is_80(load(HOME/leg['raw']/'summary.json')) for leg in m['legs']):
+
+    if not all(result_is_80(load(HOME / leg['raw'] / 'summary.json')) for leg in m['legs']):
         raise ValueError('只导出已确认的 80 米激光雷达成果')
-    out=BASE/('.writing_'+uuid.uuid4().hex)
-    out.mkdir();(out/'strips').mkdir();(out/'preview').mkdir()
-    detail='preview/'+day+'_80m_rain.las'
-    datafile=path/'classified.las'
-    source=stamp([datafile,path/'summary.json',path/'verification.json'])
-    with (path/'strips.csv').open(encoding='utf-8-sig')as f:rows=list(csv.DictReader(f))
-    count=m['las']['points']
-    if count!=sum(int(r['clean'])for r in rows):raise ValueError('请核对日文件点数和记录上限')
-    split=dict(pieces(rows))
-    if sum(int(v['clean'])for v in split.values())!=count:raise ValueError('分航带文件名重复')
-    parts={};nplot=0
-    with ExitStack()as stack:
-        src=stack.enter_context(laspy.open(datafile));x=src.header
-        if (x.point_format.id!=7 or str(x.version)!='1.4' or x.point_count!=count or x.parse_crs().to_epsg()!=4547
-            or (x.global_encoding.value&1)!=0):raise ValueError('主文件格式或时间系统不符')
-        h=compatible(x);pf=h.point_format
-        def opened(name):return laspy.open(out/name,mode='w',header=h)
-        small=None
-        for name,row in split.items():
-            remain=parts[name]=int(row['clean']);line=int(row['line'])
-            with opened(name)as one:
-                while remain:
-                    a=src.read_points(min(N,remain)).array
-                    if len(a)!=min(N,remain) or np.any(a['point_source_id']!=line):raise ValueError('主航带顺序或点数变化')
-                    b=pack(a,pf)
-                    points=laspy.PackedPointRecord(b,pf)
-                    one.write_points(points)
-                    k=sample(a,h)
-                    if np.any(k):
-                        if small is None:small=stack.enter_context(opened(detail))
-                        if nplot+int(k.sum())>MAX_RECORDS:raise ValueError('试验区点数已超过分带上限')
-                        small.write_points(laspy.PackedPointRecord(b[k],pf));nplot+=int(k.sum())
-                    remain-=len(a)
-            log(day+' 智点云兼容输出 '+str(line)+' / '+str(len(rows)))
-    if nplot:parts[detail]=nplot
-    if not nplot:(out/'preview').rmdir()
-    # Verify both representations against the source, in original pulse order.
-    log(day+' 正在逐点回读分航带和试验区 LAS')
+    out = BASE / ('.writing_' + uuid.uuid4().hex)
+    out.mkdir()
+    (out / 'strips').mkdir()
+    (out / 'preview').mkdir()
+    detail = 'preview/' + day + '_80m_rain.las'
+    datafile = path / 'classified.las'
+    source = stamp([datafile, path / 'summary.json', path / 'verification.json'])
+    with (path / 'strips.csv').open(encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    count = m['las']['points']
+    if count != sum(int(r['clean']) for r in rows):
+        raise ValueError('请核对日文件点数和记录上限')
+    split = dict(pieces(rows))
+    if sum(int(v['clean']) for v in split.values()) != count:
+        raise ValueError('分航带文件名重复')
+    parts = {}
+    nplot = 0
     with ExitStack() as stack:
-        inp=stack.enter_context(laspy.open(datafile))
-        dt=pf.dtype()
-        subset=stream(stack,out/detail,nplot,h)if nplot else None
-        read=0;seen=0
-        for name,row in split.items():
-            remains=parts[name]
+        src = stack.enter_context(laspy.open(datafile))
+        x = src.header
+        if (
+            x.point_format.id != 7
+            or str(x.version) != '1.4'
+            or x.point_count != count
+            or x.parse_crs().to_epsg() != 4547
+            or (x.global_encoding.value & 1) != 0
+        ):
+            raise ValueError('主文件格式或时间系统不符')
+        h = compatible(x)
+        pf = h.point_format
+
+        def opened(name):
+            return laspy.open(out / name, mode='w', header=h)
+
+        small = None
+        for name, row in split.items():
+            remain = parts[name] = int(row['clean'])
+            line = int(row['line'])
+            with opened(name) as one:
+                while remain:
+                    a = src.read_points(min(N, remain)).array
+                    if len(a) != min(N, remain) or np.any(a['point_source_id'] != line):
+                        raise ValueError('主航带顺序或点数变化')
+                    b = pack(a, pf)
+                    points = laspy.PackedPointRecord(b, pf)
+                    one.write_points(points)
+                    k = sample(a, h)
+                    if np.any(k):
+                        if small is None:
+                            small = stack.enter_context(opened(detail))
+                        if nplot + int(k.sum()) > MAX_RECORDS:
+                            raise ValueError('试验区点数已超过分带上限')
+                        small.write_points(laspy.PackedPointRecord(b[k], pf))
+                        nplot += int(k.sum())
+                    remain -= len(a)
+            log(day + ' 智点云兼容输出 ' + str(line) + ' / ' + str(len(rows)))
+    if nplot:
+        parts[detail] = nplot
+    if not nplot:
+        (out / 'preview').rmdir()
+    # Verify both representations against the source, in original pulse order.
+    log(day + ' 正在逐点回读分航带和试验区 LAS')
+    with ExitStack() as stack:
+        inp = stack.enter_context(laspy.open(datafile))
+        dt = pf.dtype()
+        subset = stream(stack, out / detail, nplot, h) if nplot else None
+        read = 0
+        seen = 0
+        for name, row in split.items():
+            remains = parts[name]
             with ExitStack() as chunk:
-                piece=stream(chunk,out/name,remains,h)
+                piece = stream(chunk, out / name, remains, h)
                 while remains:
-                    n=min(N,remains);a=inp.read_points(n).array;b=np.fromfile(piece,dtype=dt,count=n)
-                    if not len(a)==len(b)==n:raise ValueError('兼容文件截断')
-                    verify_source(a,b)
-                    k=sample(a,h)
+                    n = min(N, remains)
+                    a = inp.read_points(n).array
+                    b = np.fromfile(piece, dtype=dt, count=n)
+                    if not len(a) == len(b) == n:
+                        raise ValueError('兼容文件截断')
+                    verify_source(a, b)
+                    k = sample(a, h)
                     if k.any():
-                        part=b[k]
-                        if subset is None or subset.read(part.nbytes)!=part.tobytes():raise ValueError('试验区文件点序或数据不一致')
-                        seen+=len(part)
-                    read+=n;remains-=n
-                if piece.read(1):raise ValueError('分带点数过多')
-        if read!=count or seen!=nplot or (subset and subset.read(1)):raise ValueError('回读总点数不一致')
-    if source!=stamp([datafile,path/'summary.json',path/'verification.json']):raise ValueError('主文件已变化')
-    files={k:dict(points=v,bytes=(out/k).stat().st_size)for k,v in parts.items()}
-    data=dict(state='passed',created=clock(),date=day,name=tag,source=source,flights=[r['flight']for r in m['legs']],
-        format='LAS 1.2 / 3',record_size=34,epsg=4547,gps_time='week seconds',points=count,strips=len(split),sample_points=nplot,
-        delivery='strips-v1',detail=detail if nplot else None,files=files,checked_fields=list(COPY)+['classification','return_number','number_of_returns','flags','scan_angle (rounded degree)'])
-    note=instructions(day,datafile,data['detail'],data['strips'])
-    (out/'导入说明.txt').write_text(note,encoding='utf-8-sig')
-    save_json(out/'check.json',data)
+                        part = b[k]
+                        if subset is None or subset.read(part.nbytes) != part.tobytes():
+                            raise ValueError('试验区文件点序或数据不一致')
+                        seen += len(part)
+                    read += n
+                    remains -= n
+                if piece.read(1):
+                    raise ValueError('分带点数过多')
+        if read != count or seen != nplot or (subset and subset.read(1)):
+            raise ValueError('回读总点数不一致')
+    if source != stamp([datafile, path / 'summary.json', path / 'verification.json']):
+        raise ValueError('主文件已变化')
+    files = {k: dict(points=v, bytes=(out / k).stat().st_size) for k, v in parts.items()}
+    data = dict(
+        state='passed',
+        created=clock(),
+        date=day,
+        name=tag,
+        source=source,
+        flights=[r['flight'] for r in m['legs']],
+        format='LAS 1.2 / 3',
+        record_size=34,
+        epsg=4547,
+        gps_time='week seconds',
+        points=count,
+        strips=len(split),
+        sample_points=nplot,
+        delivery='strips-v1',
+        detail=detail if nplot else None,
+        files=files,
+        checked_fields=list(COPY)
+        + ['classification', 'return_number', 'number_of_returns', 'flags', 'scan_angle (rounded degree)'],
+    )
+    note = instructions(day, datafile, data['detail'], data['strips'])
+    (out / '导入说明.txt').write_text(note, encoding='utf-8-sig')
+    save_json(out / 'check.json', data)
     out.rename(root)
-    save_json(path/'smartpoint.json',data)
-    if old(path)!=data:raise RuntimeError('发布后的 LAS 目录核对失败')
-    log(day+' 智点云兼容文件已通过回读 '+str(count)+' 点，试验区 '+str(nplot)+' 点')
+    save_json(path / 'smartpoint.json', data)
+    if old(path) != data:
+        raise RuntimeError('发布后的 LAS 目录核对失败')
+    log(day + ' 智点云兼容文件已通过回读 ' + str(count) + ' 点，试验区 ' + str(nplot) + ' 点')
     return data

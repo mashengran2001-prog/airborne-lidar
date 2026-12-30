@@ -1,8 +1,10 @@
 """Local smoke test. No flight files or desktop windows are needed."""
+
 from pathlib import Path
 import os
 import sys
 import tempfile
+
 
 def main():
     here = Path(__file__).resolve().parent
@@ -20,6 +22,7 @@ def main():
         import survey
         from project_ui import create_request, checked_output, STATE, load
         from workbench import configure, Window
+
         assert pyproj.CRS.from_epsg(4547).to_epsg() == 4547
         assert rasterio.crs.CRS.from_epsg(4547).to_epsg() == 4547
         assert STATE.is_relative_to(base)
@@ -27,8 +30,7 @@ def main():
             assert survey.accepts_80('sample', [base / height / 'file.lvx']) is expected
         raw = base / 'input' / '80m'
         raw.mkdir(parents=True)
-        cfg = {'raw':str(raw), 'pos':'', 'device':'', 'output':str(base / 'out'),
-               'mode':'smooth', 'reuse':True}
+        cfg = {'raw': str(raw), 'pos': '', 'device': '', 'output': str(base / 'out'), 'mode': 'smooth', 'reuse': True}
         assert checked_output(cfg) == base / 'out'
         try:
             checked_output(dict(cfg, output=str(raw / 'out')))
@@ -44,6 +46,7 @@ def main():
         view.close()
         app.processEvents()
     print('OK: numerical modules, CRS, height filtering, paths, request, Qt window.')
+
 
 if __name__ == '__main__':
     main()

@@ -1,4 +1,5 @@
 """工作机上的自动处理队列。对稳定的输入按架次顺序执行完整的离线处理。"""
+
 from __future__ import annotations
 
 import argparse
@@ -12,14 +13,14 @@ import sys
 import time
 
 # Keep the unattended numerical workload in this process small on the shared workstation.
-if __name__ == "__main__" and len(sys.argv)>1 and sys.argv[1] in ("watch","batch"):
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("watch", "batch"):
     import ctypes
+
     ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
-    for key in ("OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","OMP_NUM_THREADS","NUMEXPR_NUM_THREADS"):
+    for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[key] = "1"
 
-from lidar import (DEFAULT_DEVICE, DEFAULT_ROOT, HOME_DIR, OUTPUTS, RUNS, process,
-                   save_json, settings, stamp)
+from lidar import DEFAULT_DEVICE, DEFAULT_ROOT, HOME_DIR, OUTPUTS, RUNS, process, save_json, settings, stamp
 from survey import discover, list_files, same_record
 
 INBOX = HOME_DIR / "inbox"
@@ -57,7 +58,7 @@ def single_instance(path):
 
 
 def running():
-    with single_instance(STATE/"watch.lock") as acquired:
+    with single_instance(STATE / "watch.lock") as acquired:
         return not acquired
 
 
@@ -84,26 +85,27 @@ def unchanged(old, current):
 
 def verified(flight, files, adjusted=False, raw_name=None):
     """Reuse only this program's completed and read-back-checked results for unchanged inputs."""
-    for folder in sorted(RUNS.glob(flight+"_*"), reverse=True):
-        status = read(folder/"status.json", {})
+    for folder in sorted(RUNS.glob(flight + "_*"), reverse=True):
+        status = read(folder / "status.json", {})
         if status.get("state") != "completed":
             continue
-        report = read(folder/"summary.json", {})
+        report = read(folder / "summary.json", {})
         if report.get("settings") != settings(leveling=adjusted) or not unchanged(report.get("inputs"), files):
             continue
         if report.get("leveling") != adjusted or (raw_name and report.get("raw_directory") != raw_name):
             continue
         sizes = report.get("verified_outputs", {})
         try:
-            if all(sizes.get(f, 0) > 0 and (folder/f).stat().st_size == sizes[f] for f in OUTPUTS):
+            if all(sizes.get(f, 0) > 0 and (folder / f).stat().st_size == sizes[f] for f in OUTPUTS):
                 if adjusted:
-                    proof = read(folder/"point_check.json", {})
-                    if (proof.get("state") != "passed" or proof.get("points") != report["cloud"]["points"]
-                            or (folder/"point_check.json").stat().st_size != sizes.get("point_check.json")):
+                    proof = read(folder / "point_check.json", {})
+                    if (
+                        proof.get("state") != "passed"
+                        or proof.get("points") != report["cloud"]["points"]
+                        or (folder / "point_check.json").stat().st_size != sizes.get("point_check.json")
+                    ):
                         continue
                 return folder
         except OSError:
             continue
     return None
-
-
