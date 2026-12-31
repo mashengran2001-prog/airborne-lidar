@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light"><title>接缝优化 · 地形成果</title>
+<style>
+:root{--ink:#18342f;--mute:#516964;--edge:#d2ddd5;--green:#146955;--bg:#f1f4ed;--gold:#c78241;font:14px/1.55 "Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body,h1,h2,h3,p,dl,dd{margin:0}a{color:var(--green);text-underline-offset:3px}button,select{font:inherit;color:inherit;cursor:pointer}button{padding:7px 12px;border-radius:6px;border:1px solid var(--edge);background:white;white-space:nowrap}button:hover{background:#ebf2ec}button:focus-visible,a:focus-visible{outline:3px solid #d6a24e;outline-offset:2px}button[aria-pressed=true]{background:#185f51;color:white;border-color:#185f51}
+.top{background:#123d35;color:white}.top section,main{max-width:1780px;margin:auto;padding:0 clamp(15px,3vw,56px)}.top section,.title,.tools,.flex,.row,.links,.tabs,.nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top section{min-height:78px;justify-content:space-between;padding-block:12px}.brand{display:flex;align-items:center;gap:13px}.brand svg{color:#c8dda5}h1{font-size:22px;font-weight:600;letter-spacing:.06em}.top small{font:11px/1.4 Consolas,monospace;letter-spacing:.12em;color:#c1d6ce}.nav a{color:#e1eee8;text-decoration:none;padding:6px 9px;border-radius:4px}.nav a:hover{background:#24584b}.nav a:last-child{border:1px solid #5c8376}
+main{padding-block:19px 45px}.title,.tools,.row{justify-content:space-between}.title{margin-bottom:16px}.tabs{gap:6px}.tabs button{font-weight:600;font-size:15px;padding:8px 16px}#total{color:var(--mute);font-size:13px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(332px,360px);gap:16px;align-items:start}.maincol,.side{display:grid;gap:15px;min-width:0}.box{background:white;border:1px solid var(--edge);border-radius:12px;overflow:hidden;box-shadow:0 3px 8px #1c433c05}.pad{padding:18px 19px}.tools{padding:10px 13px;gap:6px}.tools .flex{gap:4px}.tools button{font-size:13px;padding:6px 10px}.tools button:not([aria-pressed=true]){border-color:transparent}.tools label{display:flex;align-items:center;gap:4px;cursor:pointer;margin:0 4px;font-size:13px}input{accent-color:var(--green)}.tools #focus{border:1px solid var(--edge)}
+.map{position:relative;min-height:420px;height:clamp(420px,54vh,770px);background-color:#e4ebe4;background-image:radial-gradient(#c8d6ce .75px,transparent .75px);background-size:14px 14px;border-block:1px solid var(--edge);overflow:hidden}canvas{width:100%;height:100%;display:block}#view{touch-action:none;cursor:crosshair}.zoom{display:grid;position:absolute;right:14px;top:14px;gap:5px}.zoom button{font-size:22px;line-height:1;width:36px;height:36px;padding:0;box-shadow:0 2px 4px #143c2912}.zoom #reset{font-size:12px}
+#busy{position:absolute;top:45%;left:50%;transform:translateX(-50%);background:#133c35ee;padding:10px 17px;border-radius:7px;color:white;pointer-events:none}
+#legend{position:absolute;bottom:12px;left:12px;max-width:calc(100% - 24px);background:#fffffff2;box-shadow:0 1px 6px #00240d15;border:1px solid #163f3315;border-radius:7px;font-size:12px;padding:8px 12px;pointer-events:none}.grad{height:7px;margin:4px 0;border-radius:4px;min-width:200px}.end{display:flex;justify-content:space-between;font:12px/1.5 Consolas,monospace;color:var(--mute)}.key{display:inline-flex;align-items:center;gap:5px;margin-right:10px}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;flex-shrink:0}
+#coords{display:block;background:#fcfdfb;min-height:37px;line-height:21px;color:var(--mute);font-size:12.5px;padding:8px 14px}h2{font-size:17px;font-weight:650}h3{font-size:14px;font-weight:600;margin-bottom:8px}.tiny,.hint{color:var(--mute);font-size:12px}.hint{margin-top:9px;line-height:1.75}.plot{height:155px;margin-top:8px}.stat{display:flex;justify-content:space-between;gap:10px;margin:14px 0}.stat>div{flex:1}.stat strong{font:600 25px/1.35 "Segoe UI",Arial,sans-serif;display:block;letter-spacing:-.035em}.ok{background:#e0f2e7;color:#146048;padding:3px 8px;border-radius:20px;font-size:12px}.ok:before{content:"";background:#23805b;width:6px;height:6px;border-radius:50%;display:inline-block;margin-right:5px;vertical-align:2px}
+dl{display:grid;grid-template-columns:1fr auto;column-gap:10px;row-gap:7px}dt{color:var(--mute)}dd{text-align:right;font-weight:550}.meter{height:6px;margin:7px 0 9px;display:flex;background:#e5ebe6;border-radius:6px;overflow:hidden}.meter i{height:100%}.rule{border-top:1px solid #e3eae5;margin:15px 0}.note{margin-top:15px;background:#fcf5e7;border-left:3px solid #dcab58;padding:9px 10px;font-size:12.5px;line-height:1.7;color:#785126}.note.good{background:#e7f5e9;border-color:#5cac73;color:#165841}
+.import{padding:15px 16px;margin-bottom:20px;background:#edf6f2;border-radius:9px}.import .links{display:flex;flex-wrap:wrap;margin:12px 0 7px;font-weight:600}.import .hint{margin-bottom:0}.filelist{margin-top:9px}.filelist a{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #edf0eb;text-decoration:none}.filelist a:hover,.links a:hover{text-decoration:underline}.filelist a span:last-child{color:var(--mute);font-size:12px;margin-left:auto}.links{column-gap:16px;row-gap:7px;font-size:13px}.links a{text-decoration:none}
+.wide{margin-top:16px}.overflow{overflow:auto}table{width:100%;border-collapse:collapse;text-align:right;margin:12px 0;font-size:13px}th,td{padding:10px 12px;border-bottom:1px solid #e5ece6;white-space:nowrap}th:first-child,td:first-child{text-align:left}th{background:#eff4ee;color:#4c645c;font-weight:500}tr:last-child td{border-bottom:0}.sep{color:#96a69f;margin-inline:7px}.num{font-family:"Segoe UI",Arial,sans-serif}.evidence{display:grid;grid-template-columns:1fr 1fr;gap:22px}.evidence p{color:var(--mute);font-size:13px;line-height:1.85}footer{padding-top:18px;font-size:12px;color:var(--mute)}details{margin-top:13px}summary{cursor:pointer;color:var(--green);font-weight:500}#sectionMode,#clear{font-size:12px;padding:5px 9px}
+@media(max-width:1100px){.layout{grid-template-columns:minmax(0,1fr) 312px}.pad{padding:14px}.tabs button{padding:7px 10px}.tools button{padding:6px}.stat strong{font-size:21px}}
+@media(max-width:930px){.layout{display:block}.side{margin-top:14px;grid-template-columns:1fr 1fr}.map{height:55vh}.evidence{grid-template-columns:1fr}.title{align-items:flex-start}}
+@media(max-width:630px){.side{grid-template-columns:1fr}.nav{font-size:13px}.top section{gap:8px}.map{min-height:340px}.pad{padding:13px}.tabs{gap:5px}.tabs button{font-size:13px}h1{font-size:19px}.tools button{font-size:12px}.tools{padding:7px}.grad{min-width:150px}main{padding-inline:10px}}
+</style></head><body>
+<header class="top"><section><div class="brand">
+<svg width="46" height="46" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 32 13 13 32 4 44 17 38 34 17 44Z"/><path d="M9 30 17 16 31 10 39 18 34 30 18 39Z"/><path d="m15 28 5-9 10-4 4 6-4 7-10 5Z"/><path d="m21 26 3-5 4-1 1 4-5 4Z"/><circle cx="24" cy="24" r="1" fill="currentColor"/></svg>
+<div><h1>80 米机载激光雷达 · 接缝优化</h1><small>FIELD ATLAS　/　CGCS2000　·　114°E</small></div></div>
+<nav class="nav"><a href="导入说明.txt">导入说明</a><a href="flights.csv">架次清单</a><a href="days.csv">下载各日汇总</a></nav></section></header>
+<main><div class="title"><div id="tabs" class="tabs" aria-label="测次选择"></div><span id="total"></span></div>
+<div class="layout"><div class="maincol"><section class="box">
+<div class="tools"><div class="flex" id="modes"></div><div class="flex"><label><input id="lines" type="checkbox">等高线</label><button id="focus">试验区</button><a id="open3d" style="margin-left:5px;padding:5px 10px;background:#e0f2e7;border-radius:5px;text-decoration:none" hidden>三维点云 ↗</a></div></div>
+<div class="map"><canvas id="view" aria-label="交互地图，滚轮缩放，拖动平移"></canvas><div class="zoom"><button id="plus" aria-label="放大">+</button><button id="minus" aria-label="缩小">−</button><button id="reset">全区</button></div><div id="busy">正在载入本地影像</div><div id="legend"></div></div>
+<output id="coords">滚轮缩放，拖动平移。将指针移到地图上读取坐标和高程。</output>
+</section>
+<section class="box pad"><div class="row"><h2>地形剖面</h2><div class="flex"><span class="key"><i class="sw" style="background:#216754"></i>地面</span><span class="key"><i class="sw" style="background:#dc7e38"></i>表面</span><button id="sectionMode" aria-pressed="false">画剖面</button><button id="clear">默认线</button></div></div>
+<div class="plot"><canvas id="plot" aria-label="沿线的地面与点云表面椭球高"></canvas></div><p class="hint" id="plotInfo">在地图上依次点选起点和终点。剖面按 0.5 米格网读取。</p></section>
+<section class="box pad"><div class="row"><h2>航带与架次</h2><a class="tiny" href="flights.csv">全部架次 CSV</a></div><div id="flights" class="overflow"></div><div id="compare"></div></section>
+</div>
+<aside class="side"><section class="box pad" id="stats"></section><section class="box pad" id="deliver"></section></aside></div>
+<section class="box pad wide"><div class="row"><h2>各测次处理结果</h2><span class="tiny">同一天的每个架次只计一次</span></div><div id="batch" class="overflow"></div>
+<div class="rule"></div><div class="evidence"><div><h3>点云与高程</h3><p>原值、相对高程平差、去重分类各自保留。先按航迹距离选带，再从交界处选取地面衔接更好的实测航带。地面模型使用地面类中位高程和局部三角插值。高程为椭球高。接缝统计仅反映重复测量的一致性。</p></div>
+<div><h3>分类与影像</h3><p>设施候选先按连续性和面形识别。离地 0.5 至 1 米、1 至 3 米、3 米及以上分别为低、中、高植被候选，未确定的点保留 1 类。图上优先显示格内较高类别号。无同日颜色的点仍保存在 LAS 中。</p></div></div></section>
+<footer class="row"><span>离线查看 · 图层为预览，测量请使用 LAS、GeoTIFF 或等高线原文件。</span><a href="导入说明.txt">导入说明</a></footer>
+</main>
+<script>
+'use strict';
+const DATA=__LOCAL_RESULTS__;
+const $=id=>document.getElementById(id),rows=DATA.scenes,fmt=n=>Number(n).toLocaleString('zh-CN'),pct=(a,b)=>(100*a/b).toFixed(2)+'%',id5=a=>a.slice(-5),date=d=>d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6),short=d=>Number(d.slice(4,6))+' 月 '+Number(d.slice(6))+' 日';
+const num=(v,n=2)=>v==null?'—':Number(v).toFixed(n),sum=f=>rows.reduce((a,b)=>a+f(b),0);
+const names=['','未定类','地面','低植被','中植被','高植被','设施候选'],keys={relief:'地面',rgb:'同日颜色',class:'分类',height:'离地高',owner:'航带',support:'地面来源'};
+const canvas=$('view'),plot=$('plot'),ctx=canvas.getContext('2d'),pk=plot.getContext('2d');
+const key=(c,label)=>'<span class="key"><i class="sw" style="background:'+c+'"></i>'+label+'</span>';
+const link=(url,label)=>'<a href="'+url+'">'+label+'</a>';
+const table=(heads,values)=>'<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+values.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+let current=null,mode='relief',raster=null,iso=null,section=null,line=[],drawing=false,origin=null,pending=null;
+let center=[],scale=1,fit=1,width=0,height=0,token=0;
+function roundData(){
+ $('total').textContent=sum(x=>x.legs.length)+' 架次　/　'+sum(x=>x.lines)+' 条航带　/　'+fmt(sum(x=>x.raw))+' 个原始解算点';
+ $('tabs').innerHTML=rows.map((v,i)=>'<button data-i="'+i+'">'+short(v.date)+(rows.filter(t=>t.date===v.date).length>1?' · '+id5(v.anchor):'')+'</button>').join('');
+ $('modes').innerHTML=Object.entries(keys).map(([k,name])=>'<button data-mode="'+k+'">'+name+'</button>').join('');
+ $('tabs').onclick=e=>{if(e.target.dataset.i!=null)select(+e.target.dataset.i)};
+ $('modes').onclick=e=>{if(e.target.dataset.mode){mode=e.target.dataset.mode;loadLayer()}};
+ $('batch').innerHTML=table(['测次','架次 / 航带','实测面积 km²','原值点数','去重去噪','地面点','同日有色','等高线'],rows.map((v,i)=>['<a href="#'+v.id+'" data-date="'+i+'">'+date(v.date)+'</a>',v.legs.length+' / '+v.lines,num(v.measured/1e6,3),fmt(v.raw),fmt(v.las.points),fmt(v.las.classes[2]),pct(v.las.rgb_valid,v.las.points),fmt(v.contours.lines)]));
+ $('batch').onclick=e=>{if(e.target.dataset.date!=null){e.preventDefault();select(+e.target.dataset.date);window.scrollTo({top:0,behavior:'smooth'})}};
+}
+function stats(v){
+ const las=v.las,t=v.terrain,c=las.classes,control=v.control,kind=v.colour,base=(v.dir||v.id)+'/',reportRoot=v.dir?'':'../';
+ const fix=v.legs.reduce((a,b)=>a+b.fixed,0),obs=v.legs.reduce((a,b)=>a+b.epochs,0);
+ const cells=(a,b)=>'<dt>'+a+'</dt><dd>'+b+'</dd>';
+ const stat=(n,label)=>'<div><strong>'+n+'</strong><span class="tiny">'+label+'</span></div>';
+ const source=kind===3?'同日正射与可见光补色':kind===2?'同日多光谱可见光合成':kind===1?'同日 RGB 正射':'无已配准的同日影像';
+ $('stats').innerHTML='<div class="row"><h2>'+date(v.date)+'</h2><span class="ok">逐点回读通过</span></div><div class="stat">'+stat(num(v.measured/1e6,3),'实测面积 / km²')+stat(num(las.points/1e8,3),'清洁点云 / 亿点')+'</div><dl>'+cells('架次 / 航带',v.legs.length+' / '+v.lines)+cells('有效定位中固定解',pct(fix,obs))+cells('解算原值',fmt(v.raw))+cells('去重去噪',fmt(las.points))+cells('地面高程 / m',num(t.z_min_m)+' – '+num(t.z_max_m))+'</dl><div class="rule"></div><div class="row"><h3>分类点数</h3><span class="tiny">自动判读</span></div><div class="meter">'+[2,1,3,4,5,6].map(i=>'<i style="background:'+DATA.classes[i]+';width:'+100*c[i]/las.points+'%"></i>').join('')+'</div><dl>'+[2,1,3,4,5,6].map(i=>cells(key(DATA.classes[i],names[i]),fmt(c[i]))).join('')+'</dl><div class="rule"></div><div class="row"><b>'+source+'</b><b>'+pct(las.rgb_valid,las.points)+'</b></div><div class="meter"><i style="background:#257d69;width:'+pct(las.rgb_valid,las.points)+'"></i></div><p class="hint">'+fmt(las.rgb_valid)+' 点有色。'+(kind===3?'同日正射 '+fmt(las.rgb_sources['1'])+' 点，另由同日多光谱补色 '+fmt(las.rgb_sources['2'])+' 点。原正射有色处保留原值。':kind===2?v.photo.frames+' 张同日照片，用 660、555、450 nm 合成显示。附近日期的影像仅用于定位，不作色源。':'无影像覆盖处不补色。')+'</p>'+(control.state==='checked'?'<p class="note good">独立检查点 '+control.used+' 个，高程 RMSE '+num(control.rmse_m,3)+' 米。</p>':'<p class="note">'+(control.state==='absent'?'未提供独立地面检查点。':'独立检查点未能用于本次检核。')+'绝对高程精度未检核。</p>');
+ const sizes=v.files;
+ const file=(name,label)=>link(base+name,'<span>'+label+'</span><span>'+((sizes[name]||0)>1e9?num(sizes[name]/1e9)+' GB':num((sizes[name]||0)/1e6,1)+' MB')+'</span>');
+ const imports=v.spc?'<div class="import"><div class="row"><h3>智点云导入</h3><span class="tiny">LAS 1.2 · 点格式 3</span></div><div class="links">'+link(v.spc.strips,'分航带文件夹 · '+fmt(v.spc.n)+' 个 LAS ↗')+(v.spc.preview?link(v.spc.preview,'试验区小样 ↗'):'')+'</div><p class="hint">全区请在智点云里一次多选本期分航带文件。小样与全区包含相同区域，请单独加载。</p></div>':'';
+ $('deliver').innerHTML=imports+'<div class="row"><h2>成果文件</h2>'+link(base,'目录 ↗')+'</div><div class="filelist">'+file('classified.las','分类点云 · LAS 1.4')+file('ground.las','地面点 · LAS')+file('vegetation.las','植被候选 · LAS')+file('structures.las','设施候选 · LAS')+file('dem.tif','地面高程 · DEM')+file('dsm.tif','表面高程 · DSM')+file('height.tif','离地高度 · GeoTIFF')+file('contours.shp','1 米等高线 · SHP')+file('contours.dxf','1 米等高线 · DXF')+'</div><p class="hint">SHP 的属性、索引与投影文件与主文件同目录。'+fmt(t.interpolated)+' 格使用三角插值，'+fmt(t.missing)+' 格有回波但无可靠地面高程。</p><details><summary>来源、覆盖与核验文件</summary><div class="filelist">'+file('owner.tif','航带号')+file('cover.tif','重叠航带数')+file('dem_source.tif','地面来源')+file('isolated.las','孤立回波')+(control.table?link(base+control.table,'独立检查点差值'):'')+'</div></details><div class="links" style="margin-top:12px">'+link(base+'strips.csv','航带对照')+link(base+'object_candidates.csv','设施候选表')+link(base+'verification.json','回读记录')+link(base+'summary.json','处理摘要')+(kind>=2?link((v.dir?base:'../imagery/')+v.date+'_ms.tif','同日可见光影像'):'')+'</div>';
+ $('flights').innerHTML=table(['架次','航带','原值点数','固定解 / 有效定位','查看点云'],v.legs.map(a=>[id5(a.flight),a.lines,fmt(a.points),fmt(a.fixed)+' / '+fmt(a.epochs),link(reportRoot+a.original+'/report.html','原值')+(a.adjusted!==a.original?'<span class="sep">·</span>'+link(reportRoot+a.adjusted+'/report.html','平差'):'')]));
+ $('compare').innerHTML=v.joints.length?'<div class="row"><h3>共同实测区的绝对高差 · 厘米</h3>'+link('joints.csv','全部对照')+'</div><div class="overflow">'+table(['架次组合','原值中位数','航带平差后','按日拼接后','拼接后 P95','查看'],v.joints.map(a=>[id5(a.reference)+' / '+id5(a.second),num(a.raw_cm),num(a.within_cm),num(a.final_cm),num(a.final_p95_cm),a.adjusted?((a.raw?link(reportRoot+a.raw+'/report.html','原值')+' · ':'')+link(reportRoot+a.adjusted+'/report.html','平差')):link(base+'view/secondary_pairs.json','按日核对')]))+'</div><p class="hint">以 '+id5(v.anchor)+' 为当天基准。'+(v.along?.length?'架次 '+v.along.map(id5).join('、')+' 同时采用了经留区检验的横向和沿航向高差改正。':'')+'前三列数值为中位数，P95 为 95% 的格网绝对高差不超过的值。'+(v.joints.some(a=>!a.adjusted)?'其余两架次互相对照时，采用各自与基准架次拼接时的高程改正。':'')+'这些数值反映重复测量的一致性。</p>':'<p class="hint">该测区没有已配对的跨架次重叠区。</p>';
+}
+function layerLegend(){
+ const t=current.terrain;
+ const grad=(name,colors,left,right)=>name+'<div class="grad" style="background:linear-gradient(90deg,'+colors.join(',')+')"></div><div class="end"><span>'+left+'</span><span>'+right+'</span></div>';
+ const labels={relief:grad('地面椭球高 · 米',DATA.relief,num(t.z_min_m,1),num(t.z_max_m,1)),height:grad('离地高度 · 米',DATA.height,'0','0.5　　　　 ≥3'),class:[2,1,3,4,5,6].map(i=>key(DATA.classes[i],names[i])).join(''),support:key('#5ea29e','地面点支持')+key('#f28145','三角插值'),owner:current.lines+' 条航带 · 颜色表示选中的航带号',rgb:current.colour===3?'同日正射优先 · 多光谱补色处仅供显示':current.colour===2?'同日可见光合成 · 仅供显示':current.colour?'同日 RGB 正射 · 无色区留空':'本测次没有同日颜色'};
+ $('legend').innerHTML=labels[mode];
+}
+function rectToScreen(p){return [width/2+(p[0]-center[0])*scale,height/2-(p[1]-center[1])*scale]}
+function at(x,y){return [center[0]+(x-width/2)/scale,center[1]-(y-height/2)/scale]}
+function boxZoom(b){
+ center=[(b[0]+b[2])/2,(b[1]+b[3])/2];
+ scale=Math.min((width-24)/(b[2]-b[0]),(height-20)/(b[3]-b[1]));
+}
+function reset(){
+ if(!current)return;
+ boxZoom(current.extent);fit=scale;draw();
+}
+function resize(){
+ const ratio=Math.min(2,devicePixelRatio||1);
+ for(const [el,c] of [[canvas,ctx],[plot,pk]]){
+  let r=el.getBoundingClientRect();el.width=Math.round(r.width*ratio);el.height=Math.round(r.height*ratio);
+  c.setTransform(ratio,0,0,ratio,0,0);
+ }
+ width=canvas.clientWidth;height=canvas.clientHeight;reset();profile();
+}
+function draw(){
+ if(!current||!center.length)return;
+ const [x0,y0,x1,y1]=current.extent, [l,t]=rectToScreen([x0,y1]),w=(x1-x0)*scale,h=(y1-y0)*scale;
+ ctx.clearRect(0,0,width,height);
+ ctx.imageSmoothingEnabled=scale<1.9||mode==='rgb'||mode==='relief';
+ if(raster&&raster.naturalWidth)ctx.drawImage(raster,l,t,w,h);
+ if($('lines').checked&&iso&&iso.naturalWidth)ctx.drawImage(iso,l,t,w,h);
+ const path=pending?[line[0],pending]:line;
+ ctx.save();
+ if(path.length===2){
+  const pts=path.map(rectToScreen);
+  ctx.beginPath();ctx.moveTo(...pts[0]);ctx.lineTo(...pts[1]);
+  ctx.strokeStyle='#143b35';ctx.lineWidth=3.3;ctx.stroke();
+  ctx.strokeStyle='#fff5cd';ctx.lineWidth=1.6;ctx.setLineDash([6,3]);ctx.stroke();ctx.setLineDash([]);
+  for(let i=0;i<2;i++){let [x,y]=pts[i];ctx.beginPath();ctx.arc(x,y,10,0,2*Math.PI);ctx.fillStyle='#fff9e9';ctx.fill();ctx.strokeStyle='#164335';ctx.lineWidth=1.5;ctx.stroke();ctx.textAlign='center';ctx.fillStyle='#164335';ctx.font='bold 12px Segoe UI';ctx.fillText(i?'B':'A',x,y+4)}
+ }
+ ctx.restore();
+ const q=95/scale,base=10**Math.floor(Math.log10(q)),len=base*(q>=5*base?5:q>=2*base?2:1);
+ ctx.save();ctx.translate(width-16,height-15);ctx.lineWidth=2;ctx.strokeStyle='#18372d';ctx.fillStyle='#ffffffdf';ctx.fillRect(-len*scale-10,-29,len*scale+18,36);ctx.beginPath();ctx.moveTo(-len*scale,-6);ctx.lineTo(-len*scale,0);ctx.lineTo(0,0);ctx.lineTo(0,-6);ctx.stroke();ctx.fillStyle='#163930';ctx.font='12px Segoe UI';ctx.textAlign='center';ctx.fillText(len+' m',-len*scale/2,-10);ctx.restore();
+ ctx.save();ctx.translate(29,32);ctx.textAlign='center';ctx.font='bold 13px Segoe UI';ctx.fillStyle='#174439';ctx.fillText('N',0,-9);ctx.beginPath();ctx.moveTo(0,-5);ctx.lineTo(-7,16);ctx.lineTo(0,11);ctx.lineTo(7,16);ctx.closePath();ctx.fill();ctx.restore();
+}
+function zoom(by,x=width/2,y=height/2){
+ let old=at(x,y);scale=Math.max(.83*fit,Math.min(fit*180,100,scale*by));let after=at(x,y);
+ center=[center[0]+old[0]-after[0],center[1]+old[1]-after[1]];draw();
+}
+function loadLayer(){
+ const now=++token;
+ $('busy').hidden=false;$('busy').textContent='正在载入本地影像';
+ Array.from($('modes').children).forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)));
+ layerLegend();let img=new Image();
+ img.onload=()=>{if(token!==now)return;raster=img;$('busy').hidden=true;draw()};
+ img.onerror=()=>{if(token!==now)return;raster=null;$('busy').hidden=false;$('busy').textContent='图层缺失，请核对成果目录';draw()};
+ img.src=(current.dir||current.id)+'/view/'+mode+'.webp';
+}
+function sample(x,y){
+ if(!section)return null;
+ let [x0,y0,x1,y1]=current.extent,c=Math.floor((x-x0)*2),r=Math.floor((y1-y)*2),nx=(x1-x0)*2;
+ if(r<0||c<0||r>=(y1-y0)*2||c>=nx)return null;
+ const ix=2*(r*nx+c),a=section.array;
+ return [a[ix]?section.offset+a[ix]*.01:null,a[ix+1]?section.offset+a[ix+1]*.01:null];
+}
+function defaultLine(){
+ const [x0,y0,x1,y1]=current.extent;
+ if(current.firstLine)line=current.firstLine.map(p=>p.slice());
+ else line=[[x0+(x1-x0)*.25,(y0+y1)/2],[x1-(x1-x0)*.25,(y0+y1)/2]];
+ drawing=false;pending=null;$('sectionMode').setAttribute('aria-pressed','false');draw();profile();
+}
+function plotMessage(s){pk.clearRect(0,0,plot.clientWidth,plot.clientHeight);pk.font='13px Microsoft YaHei UI';pk.fillStyle='#647a70';pk.fillText(s,10,65)}
+function profile(){
+ if(!current)return;
+ if(!section){plotMessage('正在读取地面与表面高程…');return}
+ if(line.length!==2){plotMessage('请在地图上点选第二个位置。');return}
+ const [a,b]=line,len=Math.hypot(a[0]-b[0],a[1]-b[1]),count=Math.max(2,Math.min(6000,Math.ceil(len/.5)+1));
+ const values=Array.from({length:count},(_,i)=>sample(a[0]+i*(b[0]-a[0])/(count-1),a[1]+i*(b[1]-a[1])/(count-1))||[null,null]);
+ const good=values.flat().filter(Number.isFinite);
+ if(!good.length){plotMessage('这条剖面没有有效高程。');$('plotInfo').textContent='请将剖面移动到有实测高程的位置。';return}
+ const low=Math.floor(Math.min(...good)*10-1)/10,high=Math.ceil(Math.max(...good)*10+1)/10;
+ const W=plot.clientWidth,H=plot.clientHeight,left=57,w=W-left-18,h=H-36;
+ pk.clearRect(0,0,W,H);pk.font='12px Segoe UI';pk.textAlign='right';pk.lineWidth=1;
+ for(let i=0;i<=4;i++){
+  const y=10+i*h/4;pk.strokeStyle='#dfe9e2';pk.beginPath();pk.moveTo(left,y);pk.lineTo(left+w,y);pk.stroke();
+  pk.fillStyle='#526c61';pk.fillText(num(high-(high-low)*i/4,high-low<.6?2:1),left-7,y+4)
+ }
+ pk.textAlign='center';for(let i=0;i<=4;i++)pk.fillText(i===0?'A':i===4?'B':num(len*i/4,1)+' m',left+i*w/4,H-4);
+ for(const j of [1,0]){
+  pk.beginPath();let started=false;values.forEach((v,i)=>{const q=v[j];if(q==null){started=false;return}const x=left+w*i/(count-1),y=10+h*(high-q)/(high-low);if(started)pk.lineTo(x,y);else pk.moveTo(x,y);started=true});
+  pk.strokeStyle=j?'#dc7e38':'#216754';pk.lineWidth=j?1.6:2;pk.stroke()
+ }
+ const agl=values.filter(v=>v.every(Number.isFinite)).map(v=>v[1]-v[0]);
+ $('plotInfo').textContent='水平长度 '+num(len,1)+' 米　·　'+(agl.length?'沿线最大离地高 '+num(Math.max(...agl))+' 米　·　':'')+'纵轴为椭球高（米）。0.5 米格网，预览取至厘米。';
+}
+window.fieldSection=async(name,offset,payload)=>{
+ if(!current||current.id!==name)return;
+ try{
+  const bytes=atob(payload),b=new Uint8Array(bytes.length);
+  for(let i=0;i<bytes.length;i++)b[i]=bytes.charCodeAt(i);
+  const stream=new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate'));
+  const a=new Uint16Array(await new Response(stream).arrayBuffer());if(current.id!==name)return;
+  const n=4*(current.extent[2]-current.extent[0]);
+  for(let r=0;r<a.length;r+=n)for(let j=r+2;j<r+n;j++)a[j]+=a[j-2];
+  section={array:a,offset};profile()
+ }catch(e){plotMessage('浏览器未能解码剖面，请使用本机新版 Edge。')}
+};
+function select(i){
+ current=rows[i];section=null;raster=null;iso=null;
+ Array.from($('tabs').children).forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+ const p=current.id;
+ $('open3d').hidden=!current.hasCloud;if(current.hasCloud)$('open3d').href='cloud.html#'+p;
+ location.hash=p;
+ $('focus').disabled=!current.rain||!current.trialBounds?.length;
+ $('coords').textContent='滚轮缩放，拖动平移。将指针移到地图上读取坐标和高程。';
+ stats(current);resize();loadLayer();defaultLine();
+ const overlay=new Image();overlay.onload=()=>{if(p===current.id){iso=overlay;draw()}};overlay.src=(current.dir||p)+'/view/lines.webp';
+ $('sectionData')?.remove();
+ const script=document.createElement('script');script.id='sectionData';script.src=(current.dir||p)+'/view/profile.js';
+ script.onerror=()=>plotMessage('未找到当前测次的剖面文件。');document.body.appendChild(script)
+}
+function eventPoint(e){let r=canvas.getBoundingClientRect();return[e.clientX-r.left,e.clientY-r.top]}
+canvas.addEventListener('wheel',e=>{e.preventDefault();zoom(Math.exp(-e.deltaY*.0012),...eventPoint(e))},{passive:false});
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);origin={point:eventPoint(e),center:center.slice()};canvas.style.cursor=drawing?'crosshair':'grabbing'};
+canvas.onpointermove=e=>{
+ const p=eventPoint(e);let [x,y]=at(...p);let z=sample(x,y);
+ $('coords').textContent='E '+num(x)+' m　 N '+num(y)+' m　│　地面 '+num(z?.[0])+' m　 表面 '+num(z?.[1])+' m　 离地 '+num(z&&z.every(Number.isFinite)?z[1]-z[0]:null)+' m';
+ if(origin&&!drawing){center=[origin.center[0]-(p[0]-origin.point[0])/scale,origin.center[1]+(p[1]-origin.point[1])/scale];draw()}
+ if(drawing&&line.length===1){pending=[x,y];draw()}
+};
+canvas.onpointerup=e=>{
+ if(origin&&drawing){const pt=at(...eventPoint(e));pending=null;
+  if(line.length!==1){line=[pt];$('plotInfo').textContent='请再点选剖面终点。'}
+  else{line.push(pt);drawing=false;$('sectionMode').setAttribute('aria-pressed','false')}
+  draw();profile()
+ }
+ origin=null;canvas.style.cursor='crosshair'
+};
+canvas.onpointercancel=()=>{origin=null;canvas.style.cursor='crosshair'};
+$('sectionMode').onclick=()=>{if(drawing){defaultLine();return}drawing=true;line=[];pending=null;$('sectionMode').setAttribute('aria-pressed','true');$('plotInfo').textContent='依次在地图上点选 A、B 两个位置。';plotMessage('请在地图上点选剖面起点。');draw()};
+$('clear').onclick=defaultLine;$('reset').onclick=reset;$('plus').onclick=()=>zoom(1.75);$('minus').onclick=()=>zoom(1/1.75);$('lines').onchange=draw;
+$('focus').onclick=()=>{if(current.trialBounds?.length)boxZoom(current.trialBounds);draw()};
+roundData();
+const preset=rows.findIndex(x=>x.id===location.hash.slice(1));
+select(preset>=0?preset:0);
+window.onresize=resize;
+</script></body></html>

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三维点云</title><style>
+*{box-sizing:border-box}body{margin:0;color:#e6f4e8;background:#0d211f;font:14px/1.5 "Microsoft YaHei UI","Segoe UI",sans-serif;display:flex;flex-direction:column;height:100dvh;overflow:hidden;font-variant-numeric:tabular-nums}
+a{color:#bee1bc;text-decoration:none}a:hover{text-decoration:underline}header,.tools,footer,.group,aside{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.tools,footer{justify-content:space-between;padding:12px 2.4%}header{border-bottom:1px solid #38524c}h1{font-size:19px;font-weight:600;letter-spacing:.04em;margin:0 14px 0 0}.group{gap:6px}
+button,select{cursor:pointer;background:#203f39;border:1px solid #425f56;border-radius:6px;color:#f0f7f4;font:inherit;min-height:33px;padding:5px 12px}button[aria-pressed=true]{color:#133e34;background:#d6e9c1;border-color:#c2dca5}button:disabled{opacity:.4;cursor:default}button:hover:not(:disabled){border-color:#bfdeac}select{max-width:100%}
+#area{flex:1;position:relative;min-height:200px;border-block:1px solid #39524a;overflow:hidden;background:radial-gradient(ellipse at 50% 40%,#223d39 0,#0a191b 94%)}
+#cloud{width:100%;height:100%;display:block;cursor:grab;touch-action:none}#cloud:active{cursor:grabbing}
+.panel{background:#081e1ce6;border:1px solid #66907b55;padding:10px 14px;position:absolute;border-radius:8px;box-shadow:0 3px 25px #05120f32;color:#c6e4d7}#note{left:2.4%;bottom:16px;pointer-events:none;font-size:12px;max-width:85%}#count{left:2.4%;top:16px;pointer-events:none}small{font-size:12px;color:#a5c3b6}
+#count b{font-size:16px;color:white;letter-spacing:.02em}#hint{right:2.4%;top:16px;flex-direction:column;gap:6px;padding:6px}#hint button{min-width:43px;padding:4px 8px}#hint button:first-child,#hint button:nth-child(2){font-size:19px}
+#coords{font-size:13px;color:#c7e1d3}footer{padding-block:12px;min-height:49px}
+#status{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}#note i{display:inline-block;width:10px;height:10px;margin-right:5px;border-radius:50%}#note span{white-space:nowrap;margin-right:14px}.range{display:flex;align-items:center;gap:4px;font-size:13px;color:#c4ded2}input{accent-color:#c9e1a7;width:75px}
+@media(max-width:850px){h1{font-size:16px}header,.tools,footer{padding:8px 10px;gap:7px}button,select{font-size:12px;min-height:28px;padding:4px 7px}.range{font-size:11px}#note{bottom:8px;padding:6px 10px}#count{font-size:11px;top:8px;padding:6px 10px}#count b{font-size:13px}#coords{font-size:11px}#movehint{display:none}#hint{top:8px}}
+</style></head><body>
+<header><div class="group"><a href="index.html" id="back">← 地形成果</a><h1>80 米 · 三维点云</h1><select id="dates" aria-label="测次"></select></div><div class="group" id="scopes"><button data-scope="all">全测区</button><button data-scope="rain">试验区</button><a id="datafile">完整 LAS ↗</a></div></header>
+<div class="tools"><div class="group" id="modes"><button data-mode="rgb">同日颜色</button><button data-mode="class">分类</button><button data-mode="height">离地高</button><button data-mode="z">椭球高</button></div>
+<div class="group"><select id="mask" aria-label="点云筛选"><option value="all">全部点</option><option value="ground">仅地面</option><option value="vegetation">仅植被候选</option><option value="artificial">仅设施候选</option><option value="color">仅有色点</option></select>
+<label class="range">垂直比例 <select id="exag" aria-label="垂直放大倍数"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
+<label class="range">点径 <input id="size" type="range" min="1" max="5" step="1" value="2"></label></div></div>
+<div id="area"><canvas id="cloud" aria-label="取自分类 LAS 的实测三维点"></canvas><div class="panel" id="count"></div>
+<aside class="panel" id="hint"><button id="in" aria-label="放大">+</button><button id="out" aria-label="缩小">−</button><button id="topview">俯视</button><button id="sideview">侧视</button><button id="reset">复位</button></aside>
+<div class="panel" id="note"></div><div class="panel" id="status">读取本地 LAS 抽样…</div></div>
+<footer><div id="coords">移动指针查看抽样点</div><small id="movehint">拖动旋转　·　按住 Shift 拖动平移　·　滚轮缩放　·　双击复位</small></footer>
+<script>
+'use strict';
+const atlas=__CATALOG__,byId=id=>document.getElementById(id),canvas=byId('cloud'),ctx=canvas.getContext('2d'),fmt=n=>n.toLocaleString('zh-CN');
+const titles=['','未定类','地面','低植被候选','中植被候选','高植被候选','设施候选'];
+let current,scope='all',mode='rgb',meta=null,pts=null,raw=null,cl=null,colors=null,pointer=null,depth,hit,frame,pixels,w=0,h=0,panX=0,panY=0,angle=0,elev=1,zoom=1,base=1,queued=false;
+const pack=(r,g,b)=>((255<<24)|(b<<16)|(g<<8)|r)>>>0;
+function tone(hex){return pack(parseInt(hex.slice(1,3),16),parseInt(hex.slice(3,5),16),parseInt(hex.slice(5,7),16))}
+function gradient(hex){
+ const table=new Uint32Array(256);
+ for(let i=0;i<256;i++){
+  const u=i*(hex.length-1)/255,j=Math.min(hex.length-2,Math.floor(u)),t=u-j;
+  const col=[1,3,5].map(p=>Math.round((1-t)*parseInt(hex[j].slice(p,p+2),16)+t*parseInt(hex[j+1].slice(p,p+2),16)));
+  table[i]=pack(...col)
+ }
+ return table
+}
+const labels=atlas.classes.map(tone),heights=gradient(atlas.height),terrain=gradient(atlas.relief),blank=pack(121,145,147);
+function changeLook(){
+ if(!meta)return;
+ const filter=byId('mask').value,view=new Int16Array(raw.buffer);
+ let count=0;
+ for(let i=0;i<meta.n;i++){
+  const ix=i*12,k=raw[ix+6],r=raw[ix+7],g=raw[ix+8],b=raw[ix+9],rgb=(r|g|b)>0,hag=view[6*i+5];
+  if((filter==='ground'&&k!==2)||(filter==='vegetation'&&(k<3||k>5))||(filter==='artificial'&&k!==6)||(filter==='color'&&!rgb)){colors[i]=0;continue}
+  count++;
+  if(mode==='rgb')colors[i]=rgb?pack(r,g,b):blank;
+  if(mode==='class')colors[i]=labels[k];
+  if(mode==='z')colors[i]=terrain[Math.max(0,Math.min(255,Math.round((pts[3*i+2]/Math.max(meta.span_m[2],.001)+.5)*255)))];
+  if(mode==='height')colors[i]=hag===-32768?blank:heights[Math.min(255,Math.round(Math.sqrt(Math.max(0,hag)/300)*255))]
+ }
+ byId('count').innerHTML='<b>'+fmt(count)+' 个显示点</b><br><small>区域内 '+fmt(meta.total)+' 点　·　按采集顺序抽样</small>';
+ let legend=mode==='class'?titles.slice(1).map((name,i)=>'<span><i style="background:'+atlas.classes[i+1]+'"></i>'+name+'</span>').join(''):mode==='rgb'?'<i style="background:#799193"></i>灰蓝表示无同日颜色。'+(current.kind===3?'同日正射优先，原无色处使用同日可见光补色。':current.kind===2?'有色点来自同日多光谱可见光。':'有色点来自同日正射影像。'):'<div style="height:7px;border-radius:4px;background:linear-gradient(90deg,'+(mode==='z'?atlas.relief:atlas.height).join(',')+')"></div>'+(mode==='z'?'椭球高 '+meta.origin[2].toFixed(2)+' 至 '+(meta.origin[2]+meta.span_m[2]).toFixed(2)+' 米':'离地高 0 至 3 米，超出范围按端点显示');
+ byId('note').innerHTML=legend;
+ byId('status').hidden=!!count;
+ if(!count)byId('status').textContent='该抽样范围没有符合当前筛选的点';
+ request()
+}
+function request(){if(!queued){queued=true;requestAnimationFrame(render)}}
+function render(){
+ queued=false;
+ if(!meta||!frame)return;
+ pixels.fill(0);depth.fill(-Infinity);hit.fill(-1);
+ const ca=Math.cos(angle),sa=Math.sin(angle),ce=Math.cos(elev),se=Math.sin(elev),factor=+byId('exag').value;
+ const s=base*zoom,cx=w*.5+panX,cy=h*.5+panY,r=+byId('size').value,lo=-Math.floor((r-1)*.5),hi=lo+r;
+ for(let j=0,i=0;i<meta.n;i++,j+=3){
+  let col=colors[i];if(!col)continue;
+  const x=pts[j],y=pts[j+1],z=pts[j+2]*factor;
+  const u=x*ca-y*sa,v=x*sa+y*ca;
+  const c=Math.floor(cx+u*s),a=Math.floor(cy-(v*se+z*ce)*s);
+  if(c<r||a<r||c>=w-r||a>=h-r)continue;
+  const d=z*se-v*ce;
+  for(let dy=lo;dy<hi;dy++){
+   let k=(a+dy)*w+c+lo;
+   for(let dx=lo;dx<hi;dx++,k++){
+     if(d<=depth[k])continue;
+     pixels[k]=col;depth[k]=d;hit[k]=i
+   }
+  }
+ }
+ ctx.putImageData(frame,0,0)
+}
+function fit(){
+ if(!meta)return;
+ const [x,y,z]=meta.span_m;
+ base=.89*Math.min(w/Math.max(x,1),h/Math.max(y*.77+z,1));
+}
+function reset(){
+ angle=-.23;elev=.84;zoom=1;panX=panY=0;fit();request()
+}
+function resize(){
+ w=canvas.width=Math.max(1,Math.floor(canvas.clientWidth));h=canvas.height=Math.max(1,Math.floor(canvas.clientHeight));
+ frame=ctx.createImageData(w,h);pixels=new Uint32Array(frame.data.buffer);depth=new Float32Array(w*h);hit=new Int32Array(w*h);
+ fit();request()
+}
+const active=(group,tag,value)=>Array.from(byId(group).querySelectorAll('button')).forEach(b=>b.setAttribute('aria-pressed',String(b.dataset[tag]===value)));
+function load(){
+ if(!current.rain)scope='all';
+ byId('scopes').querySelector('[data-scope="rain"]').disabled=!current.rain;
+ // Without an image of the same day every point would be grey, so start with the heights.
+ byId('modes').querySelector('[data-mode="rgb"]').disabled=!current.kind;
+ if(!current.kind&&mode==='rgb')mode='z';
+ active('scopes','scope',scope);active('modes','mode',mode);
+ byId('back').href='index.html#'+current.id;byId('datafile').href=(current.dir||current.id)+'/classified.las';
+ location.hash=current.id;
+ meta=null;ctx.clearRect(0,0,w,h);byId('count').textContent='本地点云';byId('note').textContent='未对观测坐标进行拟合';
+ byId('status').hidden=false;byId('status').textContent='读取本地 LAS 抽样…';
+ byId('chunk')?.remove();const script=document.createElement('script');script.id='chunk';script.src=(current.dir||current.id)+'/view/cloud/'+scope+'.js';
+ script.onerror=()=>{byId('status').textContent='没有找到本地抽样文件'};document.body.appendChild(script)
+}
+window.cloudFromLAS=async(m,encoded)=>{
+ try{
+  const binary=atob(encoded),buf=new Uint8Array(binary.length);
+  for(let j=0;j<binary.length;j++)buf[j]=binary.charCodeAt(j);
+  const stream=new Blob([buf]).stream().pipeThrough(new DecompressionStream('deflate'));
+  const data=await new Response(stream).arrayBuffer();if(m.id!==current.id||m.name!==scope)return;
+  if(data.byteLength!==m.n*12)throw Error('文件长度不符');
+  raw=new Uint8Array(data);const ints=new Uint16Array(data);
+  pts=new Float32Array(m.n*3);colors=new Uint32Array(m.n);
+  for(let i=0;i<m.n;i++)for(let k=0;k<3;k++)pts[3*i+k]=ints[6*i+k]*m.step_mm[k]*.001-m.span_m[k]*.5;
+  meta=m;reset();changeLook()
+ }catch(err){byId('status').textContent='剖面与点云需要支持本地解压的浏览器。'+err}
+};
+function zoomAt(delta,x=w*.5,y=h*.5){
+ const next=Math.max(.2,Math.min(200,zoom*delta)),k=next/zoom;
+ panX=(panX+w*.5-x)*k+x-w*.5;panY=(panY+h*.5-y)*k+y-h*.5;zoom=next;request()
+}
+canvas.onwheel=e=>{e.preventDefault();zoomAt(Math.exp(-e.deltaY*.0013),e.offsetX,e.offsetY)};
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pointer=[e.clientX,e.clientY,e.shiftKey||e.button===1]};
+canvas.onpointermove=e=>{
+ if(!meta)return;
+ if(pointer){
+   let dx=e.clientX-pointer[0],dy=e.clientY-pointer[1];pointer[0]=e.clientX;pointer[1]=e.clientY;
+   if(pointer[2]){panX+=dx;panY+=dy}else{angle+=dx*.007;elev=Math.max(-Math.PI*.5,Math.min(Math.PI*.5,elev+dy*.006))}
+   request();return
+ }
+ const y=Math.floor(e.offsetY),x=Math.floor(e.offsetX);let idx=-1;
+ for(let n=0;n<=4&&idx<0;n++)for(let yy=Math.max(0,y-n);yy<=Math.min(h-1,y+n)&&idx<0;yy++)for(let xx=Math.max(0,x-n);xx<=Math.min(w-1,x+n);xx++){if(hit[yy*w+xx]>=0){idx=hit[yy*w+xx];break}}
+ if(idx<0){byId('coords').textContent='指向抽样点读取坐标与分类';return}
+ const u=new Uint16Array(raw.buffer),xyz=[0,1,2].map(k=>(meta.origin[k]+u[idx*6+k]*meta.step_mm[k]*.001).toFixed(2));
+ const hag=new Int16Array(raw.buffer)[idx*6+5];
+ byId('coords').textContent='E '+xyz[0]+'　N '+xyz[1]+'　Z '+xyz[2]+' m　·　'+titles[raw[idx*12+6]]+'　·　离地 '+(hag===-32768?'—':(hag/100).toFixed(2))+' m'
+};
+canvas.onpointercancel=canvas.onpointerup=()=>pointer=null;canvas.ondblclick=reset;
+byId('scopes').onclick=e=>{if(e.target.dataset.scope){scope=e.target.dataset.scope;load()}};
+byId('modes').onclick=e=>{if(e.target.dataset.mode){mode=e.target.dataset.mode;active('modes','mode',mode);changeLook()}};
+byId('mask').onchange=changeLook;byId('size').oninput=byId('exag').onchange=request;
+byId('reset').onclick=reset;byId('sideview').onclick=()=>{reset();angle=0;elev=.06;request()};byId('topview').onclick=()=>{reset();angle=0;elev=Math.PI*.5;request()};
+byId('in').onclick=()=>zoomAt(1.5);byId('out').onclick=()=>zoomAt(1/1.5);
+byId('dates').innerHTML=atlas.rows.map((s,i)=>'<option value="'+i+'">'+s.label+'</option>').join('');
+byId('dates').onchange=()=>{current=atlas.rows[+byId('dates').value];load()};
+window.onresize=resize;
+const first=Math.max(0,atlas.rows.findIndex(s=>s.id===location.hash.slice(1)));
+byId('dates').value=first;current=atlas.rows[first];resize();load();
+</script></body></html>
