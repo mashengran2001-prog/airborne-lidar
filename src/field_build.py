@@ -16,7 +16,7 @@ from field_sources import Surface, clock, file_check, grid_token, measure
 from field_terrain import MISSING, decide_objects, ground
 from store import read, save_report, stamp
 
-RELEASE = '2026.12.29-grassland-4'
+RELEASE = '2026.12.31-grassland-6'
 FIRST_PASS = ('summary.json', 'plan.json', 'cover.tif', 'owner.tif', 'dem.tif', 'dem_source.tif')
 
 
@@ -117,7 +117,18 @@ def produce(plan, req, select, products, imagery, log):
         write_table(
             out / 'object_candidates.csv',
             objs,
-            ['region', 'manmade', 'e', 'n', 'points', 'cells', 'median_h_m', 'plane_abs_m', 'echo_abs_m', 'fill'],
+            [
+                'region',
+                'manmade',
+                'e',
+                'n',
+                'points',
+                'cells',
+                'median_h_m',
+                'plane_abs_m',
+                'echo_abs_m',
+                'fill',
+            ],
         )
         stats['candidate_regions'] = sum(int(a['manmade']) for a in objs)
         rasters = write_rasters(plan, selection, grids, out, log)
@@ -177,6 +188,12 @@ def produce(plan, req, select, products, imagery, log):
             raise RuntimeError('成果汇总核验失败')
     log(f"{day}  日成果通过，{las['points']:,} 点" + (f"，{las['rgb_valid']:,} 点有色" if kind else ''))
     return stage.final
+
+
+def current_controls(m):
+    """Whether the independent heights in a delivered report still match the local check file."""
+    path = control_file(m['date'])
+    return m['checkpoints'].get('input', []) == (stamp([path]) if path.is_file() else [])
 
 
 def latest_check(path, m):

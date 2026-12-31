@@ -33,6 +33,7 @@ def run_worker(path, action):
         contextlib.redirect_stderr(stream),
     ):
         state = dict(state='running', worker_pid=os.getpid(), started=now(), started_at=time.time())
+        state.update(machine=winapi.MACHINE, process_created=winapi.process_started(os.getpid()))
         save(folder / 'status.json', state)
         from progress import Cancelled
 

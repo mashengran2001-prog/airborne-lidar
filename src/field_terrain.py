@@ -283,9 +283,9 @@ def decide_objects(plan, selection, grids, log):
         median = float(np.median(h))
         plane = span[1] >= 0.5 and median >= 0.8 and density >= 0.45 and residual <= 0.18
         echo_error = None
-        if plane:
-            # Verify the actual elevated returns, not only the per-cell upper envelope. The envelope of a
-            # dense shrub can be as smooth as a roof, but its returns are spread over the crown's depth.
+        # In a small open frame, returns below beams can dominate the sample.
+        # As in v1.0.0, apply the extra echo test only to areas wider than 30 m in both directions.
+        if plane and min(mask.shape) * 0.5 > 30.0:
             yy = r + slc[0].start
             xx = c + slc[1].start
             ci = np.searchsorted(ids, yy * s.half[1] + xx)

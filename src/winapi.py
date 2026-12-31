@@ -4,13 +4,16 @@ On Windows each function uses a typed Win32 call. Elsewhere it has a plain equiv
 on any system. A failed call never stops a job. It returns None or False and the caller decides.
 """
 
+import math
 import os
+import socket
 import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
 
 WINDOWS = os.name == 'nt'
+MACHINE = os.environ.get('COMPUTERNAME') or socket.gethostname()
 
 if WINDOWS:
     import ctypes
@@ -19,11 +22,19 @@ if WINDOWS:
     from ctypes import wintypes
 
     _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    _k32.GetCurrentProcess.restype = wintypes.HANDLE
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.OpenProcess.restype = wintypes.HANDLE
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _k32.CreateFileW.restype = wintypes.HANDLE
     _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -50,10 +61,9 @@ else:
 
 
 def quiet_worker():
-    """Yield the workstation to interactive programs and never raise a system error dialog."""
+    """Suppress error dialogs. Limit workers via parallel.threads so a busy host still schedules the job."""
     if WINDOWS:
         _k32.SetErrorMode(1 | 2 | 32768)
-        _k32.SetPriorityClass(_k32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
 
 
 def keep_awake(on=True):
@@ -73,25 +83,49 @@ def available_memory():
         return None
 
 
+def _created(handle):
+    """Read creation time from an open Windows handle. Fail closed if the time is unavailable."""
+    code = wintypes.DWORD()
+    if not _k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+        return None
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not _k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+        return None
+    ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    return ticks / 1e7 - 11644473600.0
+
+
+def legacy_log_in_use(path):
+    """In 1.0 the worker held its log open for writing throughout the job, even during a scan."""
+    if not WINDOWS:
+        return True
+    # Open for read, sharing reads and deletes but not writes. Never change the log.
+    handle = _k32.CreateFileW(str(path), 0x80000000, 1 | 4, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return ctypes.get_last_error() == 32  # sharing violation
+    _k32.CloseHandle(handle)
+    return False
+
+
+def valid_pid(pid):
+    # Win32 receives a DWORD. Reject values that would silently wrap to another process number.
+    return type(pid) is int and 0 < pid <= 0xFFFFFFFF
+
+
+def valid_time(value):
+    return type(value) in (int, float) and 0 < value < 1e12 and math.isfinite(value)
+
+
 def process_started(pid):
     """Start time (seconds since 1970) of a running process, or None if it has ended."""
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
+    if not valid_pid(pid):
         return None
     if WINDOWS:
         handle = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             return None
         try:
-            code = wintypes.DWORD()
-            if not _k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
-                return None
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not _k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
-                return 0.0
-            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-            return ticks / 1e7 - 11644473600.0
+            return _created(handle)
         finally:
             _k32.CloseHandle(handle)
     try:
@@ -106,38 +140,48 @@ def process_started(pid):
         return None
 
 
-def still_running(pid, recorded):
-    """True if `pid` is the process that noted the time `recorded` after it started.
-
-    Windows reuses process numbers. After a crash or a restart the number may belong to an unrelated
-    program, which can only have started later than the recorded time. `recorded` is seconds since 1970,
-    or an ISO local time in records written by version 1.0.
-    """
+def still_running(pid, recorded, created=None):
+    """Use the process creation time when available. Reporting times only support legacy display."""
     began = process_started(pid)
     if began is None:
         return False
+    if created is not None:
+        return valid_time(created) and (began == created if WINDOWS else abs(began - created) <= 0.02)
     try:
-        if not isinstance(recorded, (int, float)):
-            recorded = datetime.fromisoformat(recorded).timestamp()
-        return began <= recorded + 5
-    except (TypeError, ValueError):
-        return True
+        if isinstance(recorded, str):
+            return began < datetime.fromisoformat(recorded).timestamp() + 1
+        return valid_time(recorded) and began <= recorded + (0.0 if WINDOWS else 0.1)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
 
 
-def stop_process(pid, recorded):
-    """End a job that no longer reacts to a cancel request. Only ever the process that wrote the record."""
-    if not still_running(pid, recorded):
+def stop_process(pid, created):
+    """Require the exact recorded identity and use one handle for both check and termination."""
+    if not valid_pid(pid) or not valid_time(created):
         return False
     if WINDOWS:
-        handle = _k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+        handle = _k32.OpenProcess(0x1000 | 0x0001, False, pid)  # query + terminate
         if not handle:
             return False
         try:
-            return bool(_k32.TerminateProcess(handle, 1))
+            return _created(handle) == created and bool(_k32.TerminateProcess(handle, 1))
         finally:
             _k32.CloseHandle(handle)
-    os.kill(int(pid), signal.SIGKILL)
-    return True
+    # Linux test hosts expose start times through /proc with tick precision.
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            began = process_started(pid)
+            if began is None or abs(began - created) > 0.02:
+                return False
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 @contextmanager

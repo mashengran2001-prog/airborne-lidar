@@ -236,3 +236,16 @@ def test_words_for_times():
     names = ['20260715-093000_00011', '20260715-103000_00012', '20260716-083000_00013']
     assert ui_text.flights_text(names) == '2026-07-15 00011、00012；2026-07-16 00013'
     assert ui_text.job_title(dict(selected=names)) == '2026-07-15 至 07-16，3 架次'
+
+
+def test_orphaned_history_releases_the_window(app, window, state):
+    # A damaged worker record must not leave the start button following an old job.
+    folder = finished_job(state, '20260720-100000-0123abcd')
+    save(folder / 'progress.json', {'state': 'running', 'fraction': 0.3})
+    save(folder / 'status.json', [])
+    window.jobs.reload(folder)
+    app.processEvents()
+    assert window.jobs.running is None
+    assert window.jobs.record(folder)['state'] == 'failed'
+    assert window.jobs.again.isEnabled()
+    assert window.jobs.stop.isHidden()

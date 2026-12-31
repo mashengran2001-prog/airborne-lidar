@@ -12,7 +12,7 @@
 py -3.12 -X utf8 build.py
 ```
 
-脚本在本目录创建 `.venv`，安装 `requirements.txt` 所列依赖，运行自检，用 PyInstaller 生成 `dist\AirborneLiDAR.exe`，最后用生成的 EXE 处理两个模拟架次，确认打包完整。初次安装依赖需要访问软件包索引。构建会更新同名构建产物，请在独立的工作目录执行。没有 Python 启动器时，可用 64 位 Python 3.12 对应的 `python` 命令替代 `py -3.12`。
+脚本在本目录创建 `.venv`，安装 `requirements.txt` 所列依赖，运行自检，用 PyInstaller 生成 `dist\AirborneLiDAR.exe`，最后用生成的 EXE 处理两个模拟架次，确认打包完整。初次安装依赖需要访问软件包索引。构建会更新同名构建产物，请在独立的工作目录执行。`build.cmd` 依次检查已激活的虚拟环境、源码目录下的 `.venv`、`py -3.12` 和 `python`，采用首个可用的 64 位 Python 3.12。若启动器未登记 Python 3.12，可先激活对应环境，再运行 `build.cmd`。
 
 ### 直接运行源码
 

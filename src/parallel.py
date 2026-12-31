@@ -1,7 +1,7 @@
 """Run independent parts of one job side by side, within a modest share of the computer.
 
-NumPy, SciPy, file access and hashing release the interpreter lock, so threads are enough. The job keeps
-its low priority. At most half of the logical processors are used, fewer when memory is short.
+NumPy, SciPy, file access and hashing release the interpreter lock, so threads are enough.
+At most half of the logical processors are used, fewer when memory is short.
 """
 
 import os
@@ -62,15 +62,19 @@ def ordered(function, items, count, gate, tick):
     """
     with ThreadPoolExecutor(count, thread_name_prefix='lidar') as pool:
         waiting = [pool.submit(function, item) for item in items]
+        pending = set(waiting)
         try:
             while waiting:
                 while not waiting[0].done():
-                    wait(waiting, timeout=0.4, return_when=FIRST_COMPLETED)
-                    failed = next((f for f in waiting if f.done() and f.exception()), None)
-                    if failed:
-                        failed.result()
+                    # A later result may already be ready. Waiting on it again would spin.
+                    done, pending = wait(pending, timeout=0.4, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        if future.exception():
+                            future.result()
                     tick(gate.fraction)
-                yield waiting.pop(0).result()
+                first = waiting.pop(0)
+                pending.discard(first)
+                yield first.result()
         except BaseException:
             gate.stop.set()
             for f in waiting:

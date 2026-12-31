@@ -91,12 +91,21 @@ def submit(folder):
         stderr=subprocess.DEVNULL,
         creationflags=winapi.DETACHED,
     )
-    save(folder / 'job.json', dict(job_directory=str(folder), worker_pid=proc.pid, submitted=time.time()))
+    save(
+        folder / 'job.json',
+        dict(
+            job_directory=str(folder),
+            worker_pid=proc.pid,
+            submitted=time.time(),
+            machine=winapi.MACHINE,
+            process_created=winapi.process_started(proc.pid),
+        ),
+    )
 
 
 def retry(state, folder):
     """Submit the same flights and settings again. Checked intermediate results are reused."""
-    request = load(folder / 'request.json', {})
+    request = job_request(folder)
     if not request.get('selected'):
         raise ValueError('原任务记录不完整，请返回处理页重新选择')
     new = create_request(state, 'run', request['settings'], request['selected'])
@@ -104,34 +113,89 @@ def retry(state, folder):
     return new
 
 
+def _record(folder, name):
+    value = load(folder / name)
+    return value if isinstance(value, dict) else {}
+
+
+def job_request(folder):
+    req = _record(folder, 'request.json')
+    if not isinstance(req.get('settings'), dict) or not isinstance(req.get('selected'), dict):
+        return {}
+    return req
+
+
+def _local(folder, submitted, worker):
+    for info in (worker, submitted):
+        host = info.get('machine', winapi.MACHINE)
+        if not isinstance(host, str) or host.casefold() != winapi.MACHINE.casefold():
+            return False
+    path = submitted.get('job_directory', str(folder))
+    return isinstance(path, str) and Path(path) == folder
+
+
+def _running(folder, submitted, worker):
+    if worker.get('state') != 'running' or not _local(folder, submitted, worker):
+        return False
+    reported = worker.get('started_at') or worker.get('started')
+    created = worker.get('process_created')
+    if 'machine' in worker or 'process_created' in worker:
+        if not winapi.valid_time(created) or not winapi.valid_time(worker.get('started_at')):
+            return False
+    elif submitted or (folder / 'output.log').exists() or time.time() - folder.stat().st_mtime > 120:
+        # Old records lack a machine ID. A copy of the log has no local writer.
+        if not winapi.legacy_log_in_use(folder / 'output.log'):
+            return False
+    return winapi.still_running(worker.get('worker_pid'), reported, created)
+
+
 def status(folder):
-    """The current record of a job. A job whose process has gone is reported as failed."""
-    record = load(folder / 'progress.json', {})
+    """Return live progress only while the recorded worker or its launcher can be identified."""
+    record = _record(folder, 'progress.json')
     if record.get('state') in FINAL:
         return record
-    submitted = load(folder / 'job.json', {})
-    worker = load(folder / 'status.json', {})
-    if worker.get('state') in FINAL:
-        record = load(folder / 'progress.json', record)
-        if record.get('state') not in FINAL:
-            record.update(state='failed', message=worker.get('error') or '后台进程已退出，请查看完整日志')
-    elif worker.get('worker_pid'):
-        if not winapi.still_running(worker['worker_pid'], worker.get('started_at') or worker.get('started')):
-            record = load(folder / 'progress.json', record)
-            if record.get('state') not in FINAL:
-                stopped = (folder / 'cancel.request').exists()
-                record.update(
-                    state='cancelled' if stopped else 'failed',
-                    message='已停止'
-                    if stopped
-                    else '后台进程意外结束，可能是电脑重启或断电。可以重新提交，已核验的中间结果会复用',
-                )
-    elif submitted.get('worker_pid'):
-        if not winapi.still_running(submitted['worker_pid'], submitted.get('submitted')):
-            record.update(state='failed', message='后台进程未能启动。请检查安全软件是否拦截了本程序')
-    elif not record and time.time() - folder.stat().st_mtime > 120:
-        record.update(state='failed', message='上次提交未完成，可以重新提交')
-    return record or dict(state='queued', message='正在启动后台任务')
+    submitted = _record(folder, 'job.json')
+    worker = _record(folder, 'status.json')
+    state = worker.get('state')
+    if state in FINAL:
+        record = _record(folder, 'progress.json')
+        if record.get('state') in FINAL:
+            return record
+        if state == 'completed':
+            result = _record(folder, 'result.json')
+            if result.get('folder'):
+                return dict(state='completed', result=result, fraction=1.0, message=result.get('message', ''))
+        if state == 'cancelled':
+            return dict(state='cancelled', message='已停止')
+        return dict(state='failed', message=worker.get('error') or '后台进程已退出，请查看完整日志')
+    if _running(folder, submitted, worker):
+        return record if record.get('state') in ACTIVE else dict(state='running', message='正在读取任务进度')
+    if not worker and not record and time.time() - folder.stat().st_mtime <= 120:
+        # The single-file launcher starts before the worker writes status.json.
+        if not submitted or (
+            _local(folder, submitted, {})
+            and winapi.still_running(
+                submitted.get('worker_pid'), submitted.get('submitted'), submitted.get('process_created')
+            )
+        ):
+            return dict(state='queued', message='正在启动后台任务')
+    # A final update may have won the race with the liveness check.
+    latest = _record(folder, 'progress.json')
+    if latest.get('state') in FINAL:
+        return latest
+    if (folder / 'cancel.request').exists():
+        return dict(state='cancelled', message='已停止')
+    pid = worker.get('worker_pid')
+    if (
+        state == 'running'
+        and _local(folder, submitted, worker)
+        and winapi.valid_pid(pid)
+        and winapi.process_started(pid) is None
+    ):
+        return dict(
+            state='failed', message='后台进程意外结束，可能是电脑重启或断电。可以重新提交，已核验的中间结果会复用'
+        )
+    return dict(state='failed', message='无法核实原任务的后台进程，请检查日志。可以重新提交，已核验的中间结果会复用')
 
 
 def request_cancel(folder):
@@ -149,8 +213,17 @@ def cancel_requested(folder):
 
 def force_stop(folder):
     """End the process of a job that ignored a cancel request."""
-    worker = load(folder / 'status.json', {})
-    return winapi.stop_process(worker.get('worker_pid'), worker.get('started_at') or worker.get('started'))
+    worker = _record(folder, 'status.json')
+    submitted = _record(folder, 'job.json')
+    if worker.get('state') != 'running' or not worker.get('machine') or not _local(folder, submitted, worker):
+        return False
+    if not winapi.valid_time(worker.get('started_at')) or not winapi.valid_time(worker.get('process_created')):
+        return False
+    if (folder / 'job.json').exists() and not submitted:
+        return False
+    if (folder / 'progress.json').exists() and _record(folder, 'progress.json').get('state') not in ACTIVE:
+        return False
+    return winapi.stop_process(worker.get('worker_pid'), worker['process_created'])
 
 
 def all_jobs(state):
@@ -163,9 +236,9 @@ def all_jobs(state):
 def completed(state):
     """Request and result of the finished jobs, newest first."""
     for folder in all_jobs(state):
-        record = load(folder / 'progress.json', {})
-        if record.get('state') == 'completed' and record.get('result'):
-            yield load(folder / 'request.json', {}), record
+        record = _record(folder, 'progress.json')
+        if record.get('state') == 'completed' and isinstance(record.get('result'), dict):
+            yield job_request(folder), record
 
 
 def earlier_results(state, tokens):

@@ -213,6 +213,7 @@ def archived(plan):
             not m.get('measured', {}).get('seam_choice')
             or m['request']['method'] != seam_request(plan, [])['method']
             or m['request']['color'] != fb.inputs(plan)['color']
+            or not fb.current_controls(m)
         ):
             return None
         check = load(RELEASED / (day + '.json'))
@@ -288,14 +289,17 @@ def prior_result(batch, root):
             if not intact(p, manifest['files']):
                 continue
             products = [p / day / 'products' for day in manifest.get('groups', [])]
-            if any(
-                load(q / 'summary.json')['request']['color'] != fb.inputs(load(q / 'plan.json'))['color']
-                for q in products
-            ):
-                continue
-            if previous.get('index') and not Path(previous['index']).is_file():
-                continue
-            return dict(previous, reused=True, message='所选架次与已完成的成果一致，直接打开原目录')
+            for q in products:
+                meta = load(q / 'summary.json')
+                if (
+                    not fb.current_controls(meta)
+                    or meta['request']['color'] != fb.inputs(load(q / 'plan.json'))['color']
+                ):
+                    break
+            else:
+                if previous.get('index') and not Path(previous['index']).is_file():
+                    continue
+                return dict(previous, reused=True, message='所选架次与已完成的成果一致，直接打开原目录')
         except (OSError, TypeError, KeyError, ValueError):
             pass
     return None

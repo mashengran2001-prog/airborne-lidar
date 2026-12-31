@@ -11,7 +11,6 @@ import space
 import ui_theme as ui
 from progress import STAGES
 from runtime_portable import HOME
-from store import load
 from ui_text import STATES, duration, flights_text, job_title, mode_text, moment
 from ui_widgets import Elided, JobPainter, LogColors, StageBar, ask, remaining_text
 
@@ -29,7 +28,7 @@ def elapsed_seconds(record):
         # Version 1.0 noted only the times of the start and of the last change.
         until = datetime.now() if record.get('state') == 'running' else datetime.fromisoformat(record['updated'])
         return max(seconds or 0.0, (until - started).total_seconds())
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError):
         return seconds or 0.0
 
 
@@ -202,7 +201,7 @@ class JobsPage(QtWidgets.QWidget):
 
     def request(self, folder):
         if folder not in self.requests:
-            self.requests[folder] = load(folder / 'request.json', {})
+            self.requests[folder] = jobs.job_request(folder)
         return self.requests[folder]
 
     def reload(self, focus=None):

@@ -201,6 +201,33 @@ def first_line(product, trial):
         return line
 
 
+def update_control_report(writer, folder, meta, control):
+    """Refresh only the staged report when checkpoints changed after this DEM was built."""
+    if control.get('input', []) == meta['checkpoints'].get('input', []):
+        return
+
+    def record(path):
+        writer.files[path.relative_to(writer.root).as_posix()] = dict(
+            bytes=path.stat().st_size, sha256=writer.digest(path)
+        )
+
+    table = folder / 'checkpoints.csv'
+    if control.get('table'):
+        shutil.copyfile(folder / control['table'], table)
+        control['table'] = table.name
+        meta['files'][table.name] = table.stat().st_size
+        record(table)
+    else:
+        table.unlink(missing_ok=True)
+        writer.files.pop(table.relative_to(writer.root).as_posix(), None)
+        meta['files'].pop(table.name, None)
+    meta['checkpoints'] = {k: v for k, v in control.items() if k != 'table'}
+    summary = folder / 'summary.json'
+    save(summary, meta)
+    record(summary)
+    ensure(fb.current_controls(meta) and fb.valid(folder), '检查点记录在保存时已改变，请重试')
+
+
 def install_product(writer, base, plan, prior, ready, items, joints):
     names = {v['flight'] for v in plan['legs']}
     day = plan['date']
@@ -234,6 +261,7 @@ def install_product(writer, base, plan, prior, ready, items, joints):
     samples = load(folder / 'view/cloud/samples.json')
     ensure(meta['las']['points'] == samples['input_points'] == samples['samples']['all']['total'], '三维预览来源错误')
     entry = fv.scene_details(folder, meta, joints)
+    update_control_report(writer, folder, meta, entry['control'])
     sid = samples['samples']['all']['id']
     with (folder / 'view/profile.js').open('rb') as file:
         header = file.read(200)

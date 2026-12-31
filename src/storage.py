@@ -3,12 +3,13 @@
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import jobs
 import space
 from runtime_portable import BASE, EXE, FROZEN, HOME, STATE, UI
-from store import save
+from store import load, save, stamp
 from winapi import single_instance
 
 FOLDER = 'AirborneLiDAR_workspace'
@@ -21,7 +22,9 @@ def clear():
     with single_instance(STATE / 'processor.lock') as free:
         if not free:
             return False
-        shutil.rmtree(STATE / 'engine', ignore_errors=True)
+        engine = STATE / 'engine'
+        if engine.exists():
+            shutil.rmtree(engine)
         return True
 
 
@@ -38,6 +41,23 @@ def new_workspace(selected):
     return target
 
 
+def _copy_images(folder, staging, target):
+    """Copy images, rebasing only valid local image records. Never bless a changed source."""
+    images = staging / folder.name
+    shutil.copytree(folder, images)
+    for image in folder.glob('????????_ms.tif'):
+        meta = image.with_suffix('.json')
+        if not meta.is_file():
+            continue
+        record = load(meta)
+        if not isinstance(record, dict) or record.get('image') != stamp([image]):
+            raise ValueError(f'{meta.name} 与当前影像不匹配，请先检查配套文件')
+        copied = images / image.name
+        record['image'] = stamp([copied])
+        record['image'][0]['path'] = str(target / folder.name / image.name)
+        save(images / meta.name, record)
+
+
 def move(target):
     """Use `target` from the next start on.
 
@@ -51,16 +71,26 @@ def move(target):
         size = sum(map(space.folder_size, own))
         if size > space.free(target):
             raise ValueError(f'新位置放不下配套影像，需要 {space.size_text(size)}')
-        state = target / 'portable_state'
-        state.mkdir(parents=True, exist_ok=True)
-        for folder in own:
-            shutil.copytree(folder, target / folder.name, dirs_exist_ok=True)
-        for job in jobs.all_jobs(STATE):
-            if not (state / 'tasks' / job.name).exists():
+        target.mkdir(parents=True, exist_ok=True)
+        if any((target / name).exists() for name in (*OWN_FILES, 'portable_state')):
+            raise ValueError('目标已有工作区或配套数据，为避免覆盖，请选择空目录')
+        # Prepare a complete copy first. Windows rename refuses to overwrite existing folders.
+        with tempfile.TemporaryDirectory(dir=target, prefix='.moving-') as tmp:
+            staging = Path(tmp)
+            state = staging / 'portable_state'
+            state.mkdir()
+            for folder in own:
+                if folder.name == 'imagery':
+                    _copy_images(folder, staging, target)
+                else:
+                    shutil.copytree(folder, staging / folder.name)
+            for job in jobs.all_jobs(STATE):
                 shutil.copytree(job, state / 'tasks' / job.name)
-        settings = STATE / 'preferences.json'
-        if settings.is_file():
-            shutil.copy2(settings, state / settings.name)
+            settings = STATE / 'preferences.json'
+            if settings.is_file():
+                shutil.copy2(settings, state / settings.name)
+            for folder in list(staging.iterdir()):
+                folder.rename(target / folder.name)
         save(BASE / 'location.json', dict(workspace=str(target)))
         shutil.rmtree(STATE / 'engine', ignore_errors=True)
 
